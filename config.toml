@@ -1,0 +1,62 @@
+# Built-in config. ~/.config/nook/config.toml layers over it: its gaps and
+# hotkeys override these, and its rules are added.
+#
+# Hotkeys are modifiers (alt, shift, ctrl, cmd) and one key joined by `-`.
+# Keys use US layout names: a-z, 0-9, left/right/up/down, return, space, tab,
+# escape, minus, equal, comma, period, slash, semicolon, quote, grave,
+# leftbracket, rightbracket, backslash, delete.
+#
+# Commands: focus/move/resize <left|right|up|down>, workspace <1-9>,
+# send <1-9>, float, fullscreen, balance, toggle-split, reload, quit.
+#
+# Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
+# float its windows or send them to a workspace:
+#
+#   [[rule]]
+#   app = "com.apple.finder"
+#   float = true
+
+gaps = 4
+
+[bind]
+"alt-h" = "focus left"
+"alt-j" = "focus down"
+"alt-k" = "focus up"
+"alt-l" = "focus right"
+
+"alt-shift-h" = "move left"
+"alt-shift-j" = "move down"
+"alt-shift-k" = "move up"
+"alt-shift-l" = "move right"
+
+"alt-ctrl-h" = "resize left"
+"alt-ctrl-j" = "resize down"
+"alt-ctrl-k" = "resize up"
+"alt-ctrl-l" = "resize right"
+
+"alt-1" = "workspace 1"
+"alt-2" = "workspace 2"
+"alt-3" = "workspace 3"
+"alt-4" = "workspace 4"
+"alt-5" = "workspace 5"
+"alt-6" = "workspace 6"
+"alt-7" = "workspace 7"
+"alt-8" = "workspace 8"
+"alt-9" = "workspace 9"
+
+"alt-shift-1" = "send 1"
+"alt-shift-2" = "send 2"
+"alt-shift-3" = "send 3"
+"alt-shift-4" = "send 4"
+"alt-shift-5" = "send 5"
+"alt-shift-6" = "send 6"
+"alt-shift-7" = "send 7"
+"alt-shift-8" = "send 8"
+"alt-shift-9" = "send 9"
+
+"alt-shift-space" = "float"
+"alt-f" = "fullscreen"
+"alt-e" = "toggle-split"
+"alt-equal" = "balance"
+"alt-shift-r" = "reload"
+"alt-shift-q" = "quit"

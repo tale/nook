@@ -1,0 +1,659 @@
+//! All window-manager state, owned by one task. Each event changes the model,
+//! then `sync` sends every visible window's desired placement to its app's
+//! worker, which skips whatever is already true.
+
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tracing::{debug, info, warn};
+
+use crate::bsp::{Dir, Rect, Tree};
+use crate::config::{Command, Config, WORKSPACE_COUNT};
+use crate::event::{Display, Event, emit};
+use crate::runloop;
+use crate::worker::{self, Job};
+
+const RESIZE_STEP: f64 = 0.05;
+
+// Outgoing windows park once incoming ones are placed, so the desktop never
+// shows between them. A slow app holds the parking back at most this long.
+const SWITCH_PARK_DEADLINE: Duration = Duration::from_millis(200);
+
+// How long to wait for workers to put parked windows back before exiting.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+struct Window {
+    pid: i32,
+    workspace: usize,
+    is_floating: bool,
+    is_minimized: bool,
+    is_hidden: bool,
+}
+
+impl Window {
+    fn is_visible(&self) -> bool {
+        !self.is_minimized && !self.is_hidden
+    }
+
+    fn is_tiled(&self) -> bool {
+        self.is_visible() && !self.is_floating
+    }
+}
+
+#[derive(Default)]
+struct Workspace {
+    tree: Tree,
+    focused: Option<u32>,
+    zoomed: Option<u32>,
+}
+
+pub struct State {
+    config: Config,
+    display: Option<Display>,
+    apps: HashMap<i32, String>,
+    windows: HashMap<u32, Window>,
+    workspaces: Vec<Workspace>,
+    active: usize,
+    /// Set until the incoming windows of a switch are placed. Nothing parks
+    /// meanwhile.
+    switching_to: Option<usize>,
+}
+
+impl State {
+    pub fn new(config: Config) -> State {
+        State {
+            config,
+            display: None,
+            apps: HashMap::new(),
+            windows: HashMap::new(),
+            workspaces: (0..WORKSPACE_COUNT).map(|_| Workspace::default()).collect(),
+            active: 0,
+            switching_to: None,
+        }
+    }
+
+    pub fn run(mut self, rx: Receiver<Event>) {
+        for event in rx {
+            if matches!(event, Event::Command(Command::Quit)) {
+                break;
+            }
+            self.handle(event);
+        }
+
+        self.shutdown();
+    }
+
+    fn handle(&mut self, event: Event) {
+        debug!(?event);
+        let switching_to = self.switching_to;
+
+        match event {
+            Event::AppLaunched { pid, bundle_id } => self.on_app_launched(pid, bundle_id),
+            Event::AppTerminated { pid } => self.on_app_terminated(pid),
+            Event::AppActivated { pid } => {
+                worker::send(pid, Job::QueryFocus);
+            }
+            Event::AppHidden { pid, is_hidden } => {
+                let affected = self.windows_where(|w| w.pid == pid);
+                for wid in affected {
+                    self.update(wid, |w| w.is_hidden = is_hidden);
+                }
+            }
+            Event::WindowReady {
+                pid,
+                wid,
+                frame,
+                is_minimized,
+            } => self.on_window_ready(pid, wid, frame, is_minimized),
+            Event::WindowGone { wid } => self.forget(wid),
+            Event::WindowMinimized { wid, is_minimized } => self.update(wid, |w| w.is_minimized = is_minimized),
+            Event::Focused { wid } => self.on_focused(wid),
+            Event::Display(display) => self.display = Some(display),
+            Event::SwitchReady { target } => {
+                if self.switching_to == Some(target) {
+                    self.switching_to = None;
+                }
+            }
+            Event::Command(command) => self.on_command(command),
+        }
+
+        for (pid, job) in self.plan() {
+            worker::send(pid, job);
+        }
+
+        // After the placements, so each app's flush queues behind them.
+        if self.switching_to != switching_to
+            && let Some(target) = self.switching_to
+        {
+            self.report_when_placed(target);
+        }
+    }
+
+    fn on_app_launched(&mut self, pid: i32, bundle_id: String) {
+        if self.apps.contains_key(&pid) {
+            return;
+        }
+
+        debug!(pid, bundle_id, "app");
+        self.apps.insert(pid, bundle_id);
+        worker::spawn(pid);
+    }
+
+    fn on_app_terminated(&mut self, pid: i32) {
+        if self.apps.remove(&pid).is_none() {
+            return;
+        }
+
+        worker::stop(pid);
+        for wid in self.windows_where(|w| w.pid == pid) {
+            self.forget(wid);
+        }
+    }
+
+    fn on_window_ready(&mut self, pid: i32, wid: u32, frame: Rect, is_minimized: bool) {
+        if self.windows.contains_key(&wid) {
+            return;
+        }
+        let (Some(display), Some(bundle_id)) = (self.display, self.apps.get(&pid)) else {
+            return;
+        };
+
+        // The origin, not the center: a parked window's center is off-screen,
+        // and a window parked before a crash must still be picked up.
+        if !display.bounds.contains((frame.x, frame.y)) {
+            debug!(wid, "window is on another display; leaving it alone");
+            return;
+        }
+
+        let rule = self.config.rule_for(bundle_id);
+        let window = Window {
+            pid,
+            workspace: rule
+                .and_then(|r| r.workspace)
+                .map_or(self.active, |n| usize::from(n) - 1),
+            is_floating: rule.is_some_and(|r| r.float),
+            is_minimized,
+            is_hidden: false,
+        };
+
+        let is_tiled = window.is_tiled();
+        let workspace = window.workspace;
+        self.windows.insert(wid, window);
+        if is_tiled {
+            self.tile(wid, workspace);
+        }
+    }
+
+    fn on_focused(&mut self, wid: u32) {
+        let Some(window) = self.windows.get(&wid) else {
+            return;
+        };
+        let (pid, workspace) = (window.pid, window.workspace);
+        self.workspaces[workspace].focused = Some(wid);
+
+        if workspace == self.active || !window.is_visible() {
+            return;
+        }
+
+        // Cmd-Tab or a Dock click reached an app with nothing on this
+        // workspace: follow it to its window.
+        let has_window_here = self
+            .windows
+            .values()
+            .any(|w| w.pid == pid && w.workspace == self.active && w.is_visible());
+        if !has_window_here {
+            self.switch_to(workspace, false);
+        }
+    }
+
+    fn on_command(&mut self, command: Command) {
+        match command {
+            Command::Focus(dir) => self.focus_dir(dir),
+            Command::Move(dir) => self.move_dir(dir),
+            Command::Resize(dir) => {
+                if let Some(wid) = self.focused_tiled() {
+                    self.workspaces[self.active].tree.resize(wid, dir, RESIZE_STEP);
+                }
+            }
+            Command::Workspace(n) => self.switch_to(usize::from(n) - 1, true),
+            Command::Send(n) => self.send_to(usize::from(n) - 1),
+            Command::Float => {
+                if let Some(wid) = self.workspaces[self.active].focused {
+                    self.update(wid, |w| w.is_floating = !w.is_floating);
+                }
+            }
+            Command::Fullscreen => {
+                if let Some(wid) = self.focused_tiled() {
+                    let ws = &mut self.workspaces[self.active];
+                    ws.zoomed = if ws.zoomed == Some(wid) { None } else { Some(wid) };
+                }
+            }
+            Command::Balance => self.workspaces[self.active].tree.balance(),
+            Command::ToggleSplit => {
+                if let Some(wid) = self.focused_tiled() {
+                    self.workspaces[self.active].tree.toggle_split(wid);
+                }
+            }
+            Command::Reload => self.reload(),
+            // `run` stops before quit reaches here.
+            Command::Quit => {}
+        }
+    }
+
+    fn focus_dir(&mut self, dir: Dir) {
+        let Some(display) = self.display else {
+            return;
+        };
+
+        let tree = &self.workspaces[self.active].tree;
+        let next = match self.focused_tiled() {
+            Some(wid) => tree.neighbor(wid, dir, self.area(display)),
+            None => tree.windows().first().copied(),
+        };
+
+        if let Some(next) = next {
+            self.focus(next);
+        }
+    }
+
+    fn move_dir(&mut self, dir: Dir) {
+        let (Some(display), Some(wid)) = (self.display, self.focused_tiled()) else {
+            return;
+        };
+
+        let area = self.area(display);
+        let tree = &mut self.workspaces[self.active].tree;
+        if let Some(other) = tree.neighbor(wid, dir, area) {
+            tree.swap(wid, other);
+        }
+    }
+
+    fn switch_to(&mut self, target: usize, should_focus: bool) {
+        if target == self.active || target >= self.workspaces.len() {
+            return;
+        }
+
+        self.active = target;
+        self.switching_to = Some(target);
+        if should_focus && let Some(wid) = self.focus_candidate(target) {
+            self.focus(wid);
+        }
+
+        info!("workspace {}", target + 1);
+    }
+
+    /// Emits `SwitchReady` once every app with a window on `target` has
+    /// placed it, or at the deadline.
+    fn report_when_placed(&self, target: usize) {
+        let pids = self
+            .windows
+            .values()
+            .filter(|w| w.workspace == target && w.is_visible())
+            .map(|w| w.pid)
+            .collect();
+        // Spawned after this event's placements were sent, so each flush
+        // queues behind them.
+        thread::spawn(move || {
+            flush(pids, SWITCH_PARK_DEADLINE);
+            emit(Event::SwitchReady { target });
+        });
+    }
+
+    fn send_to(&mut self, target: usize) {
+        if target == self.active || target >= self.workspaces.len() {
+            return;
+        }
+        let Some(wid) = self.workspaces[self.active].focused else {
+            return;
+        };
+
+        self.update(wid, |w| w.workspace = target);
+        self.workspaces[target].focused = Some(wid);
+
+        if let Some(next) = self.focus_candidate(self.active) {
+            self.focus(next);
+        }
+    }
+
+    fn reload(&mut self) {
+        match Config::load() {
+            Ok(config) => {
+                runloop::set_binds(config.binds.clone());
+                self.config = config;
+                info!("config reloaded");
+            }
+            Err(e) => warn!("config reload failed: {e}"),
+        }
+    }
+
+    /// Applies `change` to a window and moves it between trees if that changed
+    /// whether, or where, it tiles.
+    fn update(&mut self, wid: u32, change: impl FnOnce(&mut Window)) {
+        let Some(window) = self.windows.get_mut(&wid) else {
+            return;
+        };
+
+        let before = (window.is_tiled(), window.workspace);
+        change(window);
+        let after = (window.is_tiled(), window.workspace);
+        if before == after {
+            return;
+        }
+
+        if before.0 {
+            self.untile(wid, before.1);
+        }
+        if before.1 != after.1 && self.workspaces[before.1].focused == Some(wid) {
+            self.workspaces[before.1].focused = None;
+        }
+        if after.0 {
+            self.tile(wid, after.1);
+        }
+    }
+
+    fn forget(&mut self, wid: u32) {
+        let Some(window) = self.windows.remove(&wid) else {
+            return;
+        };
+
+        self.untile(wid, window.workspace);
+        let ws = &mut self.workspaces[window.workspace];
+        if ws.focused == Some(wid) {
+            ws.focused = None;
+        }
+    }
+
+    fn tile(&mut self, wid: u32, workspace: usize) {
+        let Some(display) = self.display else {
+            return;
+        };
+
+        let area = self.area(display);
+        let ws = &mut self.workspaces[workspace];
+        ws.tree.insert(wid, ws.focused, area);
+    }
+
+    fn untile(&mut self, wid: u32, workspace: usize) {
+        let ws = &mut self.workspaces[workspace];
+        ws.tree.remove(wid);
+        if ws.zoomed == Some(wid) {
+            ws.zoomed = None;
+        }
+    }
+
+    fn focus(&mut self, wid: u32) {
+        let Some(window) = self.windows.get(&wid) else {
+            return;
+        };
+
+        self.workspaces[window.workspace].focused = Some(wid);
+        worker::send(window.pid, Job::Focus { wid });
+    }
+
+    fn focus_candidate(&self, workspace: usize) -> Option<u32> {
+        let ws = &self.workspaces[workspace];
+        ws.focused
+            .filter(|wid| {
+                self.windows
+                    .get(wid)
+                    .is_some_and(|w| w.workspace == workspace && w.is_visible())
+            })
+            .or_else(|| ws.tree.windows().first().copied())
+    }
+
+    fn focused_tiled(&self) -> Option<u32> {
+        let ws = &self.workspaces[self.active];
+        ws.focused.filter(|wid| ws.tree.contains(*wid))
+    }
+
+    /// Every visible window's target: its tile, back on screen if it floats
+    /// on the active workspace, or the corner if it belongs elsewhere.
+    fn plan(&self) -> Vec<(i32, Job)> {
+        let Some(display) = self.display else {
+            return Vec::new();
+        };
+
+        let area = self.area(display);
+        let ws = &self.workspaces[self.active];
+        let frames: HashMap<u32, Rect> = ws
+            .tree
+            .layout(area, self.config.gaps)
+            .into_iter()
+            .map(|(wid, rect)| (wid, if ws.zoomed == Some(wid) { area } else { rect }))
+            .collect();
+
+        // macOS clamps windows moved fully off-screen, so parked windows sit
+        // in the bottom-right corner with a sliver showing.
+        let (x, y) = (display.bounds.max_x() - 1.0, display.bounds.max_y() - 1.0);
+        let may_park = self.switching_to.is_none();
+
+        let mut jobs = Vec::new();
+        for (&wid, window) in &self.windows {
+            if !window.is_visible() {
+                continue;
+            }
+
+            let job = match frames.get(&wid) {
+                Some(&rect) => Job::SetFrame { wid, rect },
+                None if window.workspace == self.active => Job::Show { wid },
+                None if may_park => Job::Park { wid, x, y },
+                None => continue,
+            };
+            jobs.push((window.pid, job));
+        }
+        jobs
+    }
+
+    fn area(&self, display: Display) -> Rect {
+        display.visible.inset(self.config.gaps)
+    }
+
+    fn windows_where(&self, pred: impl Fn(&Window) -> bool) -> Vec<u32> {
+        self.windows
+            .iter()
+            .filter(|(_, w)| pred(w))
+            .map(|(&wid, _)| wid)
+            .collect()
+    }
+
+    /// Puts every parked window back, hidden and minimized ones included, so
+    /// quitting never strands one in the corner.
+    fn shutdown(&self) {
+        for (&wid, window) in &self.windows {
+            worker::send(window.pid, Job::Show { wid });
+        }
+
+        if !flush(self.apps.keys().copied().collect(), SHUTDOWN_GRACE) {
+            warn!("some apps did not answer before exit");
+        }
+
+        info!("bye");
+        std::process::exit(0);
+    }
+}
+
+/// Queues a flush on each app's worker and blocks until all of them answer.
+/// False if the deadline passes first.
+fn flush(pids: Vec<i32>, timeout: Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    let count = pids
+        .into_iter()
+        .filter(|&pid| worker::send(pid, Job::Flush(tx.clone())))
+        .count();
+
+    let deadline = Instant::now() + timeout;
+    (0..count).all(|_| {
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Rule;
+
+    const SCREEN: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1000.0,
+        h: 600.0,
+    };
+
+    // The screen inset by the default 4px gaps.
+    const AREA: Rect = Rect {
+        x: 4.0,
+        y: 4.0,
+        w: 992.0,
+        h: 592.0,
+    };
+
+    #[derive(Debug, PartialEq)]
+    enum Place {
+        Tile(Rect),
+        Show,
+        Park,
+    }
+
+    fn state() -> State {
+        let mut config = Config::defaults();
+        config.rules.push(Rule {
+            app: "two".into(),
+            float: false,
+            workspace: Some(2),
+        });
+
+        let mut state = State::new(config);
+        state.handle(Event::Display(Display {
+            visible: SCREEN,
+            bounds: SCREEN,
+        }));
+        state.apps.insert(1, "one".into());
+        state.apps.insert(2, "two".into());
+        state
+    }
+
+    fn ready(state: &mut State, pid: i32, wid: u32) {
+        state.handle(Event::WindowReady {
+            pid,
+            wid,
+            frame: Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 100.0,
+                h: 100.0,
+            },
+            is_minimized: false,
+        });
+    }
+
+    fn places(state: &State) -> HashMap<u32, Place> {
+        state
+            .plan()
+            .into_iter()
+            .filter_map(|(_, job)| match job {
+                Job::SetFrame { wid, rect } => Some((wid, Place::Tile(rect))),
+                Job::Show { wid } => Some((wid, Place::Show)),
+                Job::Park { wid, .. } => Some((wid, Place::Park)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tiles_active_and_parks_by_rule() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 2, 20);
+
+        let places = places(&state);
+        assert_eq!(places[&10], Place::Tile(AREA));
+        assert_eq!(places[&20], Place::Park);
+    }
+
+    #[test]
+    fn minimized_and_hidden_windows_leave_the_layout() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 1, 11);
+
+        state.handle(Event::WindowMinimized {
+            wid: 11,
+            is_minimized: true,
+        });
+        let after_minimize = places(&state);
+        assert_eq!(after_minimize[&10], Place::Tile(AREA));
+        assert!(!after_minimize.contains_key(&11));
+
+        state.handle(Event::WindowMinimized {
+            wid: 11,
+            is_minimized: false,
+        });
+        assert_eq!(places(&state).len(), 2);
+
+        state.handle(Event::AppHidden {
+            pid: 1,
+            is_hidden: true,
+        });
+        assert!(places(&state).is_empty());
+    }
+
+    #[test]
+    fn float_and_send() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 1, 11);
+        state.handle(Event::Focused { wid: 11 });
+
+        state.handle(Event::Command(Command::Float));
+        let floated = places(&state);
+        assert_eq!(floated[&10], Place::Tile(AREA));
+        assert_eq!(floated[&11], Place::Show);
+
+        state.handle(Event::Command(Command::Send(2)));
+        assert_eq!(places(&state)[&11], Place::Park);
+        assert_eq!(state.workspaces[0].focused, Some(10));
+    }
+
+    #[test]
+    fn switch_parks_only_after_incoming_windows_are_placed() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 2, 20);
+
+        state.handle(Event::Command(Command::Workspace(2)));
+        let during = places(&state);
+        assert_eq!(during[&20], Place::Tile(AREA));
+        assert!(!during.contains_key(&10));
+
+        // A ready report from a superseded switch parks nothing.
+        state.handle(Event::Command(Command::Workspace(3)));
+        state.handle(Event::Command(Command::Workspace(2)));
+        state.handle(Event::SwitchReady { target: 2 });
+        assert!(!places(&state).contains_key(&10));
+
+        state.handle(Event::SwitchReady { target: 1 });
+        assert_eq!(places(&state)[&10], Place::Park);
+    }
+
+    #[test]
+    fn focus_follows_an_app_only_when_it_has_nothing_here() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 2, 20);
+
+        state.handle(Event::Focused { wid: 20 });
+        assert_eq!(state.active, 1);
+
+        state.handle(Event::Command(Command::Workspace(1)));
+        ready(&mut state, 1, 11);
+        state.handle(Event::Focused { wid: 11 });
+        state.handle(Event::Command(Command::Send(2)));
+        assert_eq!(state.windows[&11].workspace, 1);
+
+        state.handle(Event::Focused { wid: 11 });
+        assert_eq!(state.active, 0);
+    }
+}

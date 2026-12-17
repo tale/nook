@@ -1,0 +1,246 @@
+//! Main thread: the hotkey event tap, app lifecycle notifications, display
+//! changes, and AX observer delivery. Everything here only forwards events.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{LazyLock, RwLock};
+
+use block2::RcBlock;
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSApplicationActivationPolicy, NSRunningApplication, NSScreen, NSWorkspace, NSWorkspaceApplicationKey,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification,
+};
+use objc2_core_foundation::{CFMachPort, CFRunLoop, CGRect, kCFRunLoopCommonModes};
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback, CGEvent, CGEventField,
+    CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
+use tracing::error;
+
+use crate::bsp::Rect;
+use crate::config::{Command, Hotkey, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
+use crate::event::{Display, Event, emit};
+
+static BINDS: LazyLock<RwLock<HashMap<Hotkey, Command>>> = LazyLock::new(Default::default);
+
+// The tap, kept to re-enable it after macOS disables it for a slow callback.
+static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+
+pub fn set_binds(binds: HashMap<Hotkey, Command>) {
+    *BINDS.write().unwrap() = binds;
+}
+
+pub fn run(mtm: MainThreadMarker) -> ! {
+    report_display(mtm);
+    install_tap();
+    observe_apps();
+    announce_running_apps();
+
+    unsafe { CGDisplayRegisterReconfigurationCallback(Some(on_display_change), ptr::null_mut()) };
+
+    CFRunLoop::run();
+    std::process::exit(0)
+}
+
+fn install_tap() {
+    let mask = 1u64 << CGEventType::KeyDown.0;
+    let tap = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(on_key),
+            ptr::null_mut(),
+        )
+    };
+    let Some(tap) = tap else {
+        error!("cannot create event tap; is Accessibility granted?");
+        std::process::exit(1);
+    };
+
+    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
+        error!("cannot create event tap source");
+        std::process::exit(1);
+    };
+
+    let Some(current) = CFRunLoop::current() else {
+        error!("no run loop on the main thread");
+        std::process::exit(1);
+    };
+    current.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+
+    // Lives for the whole process.
+    TAP.store(
+        objc2_core_foundation::CFRetained::into_raw(tap).as_ptr(),
+        Ordering::Release,
+    );
+}
+
+unsafe extern "C-unwind" fn on_key(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    _user_info: *mut c_void,
+) -> *mut CGEvent {
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        let tap = TAP.load(Ordering::Acquire);
+        if !tap.is_null() {
+            CGEvent::tap_enable(unsafe { &*tap }, true);
+        }
+        return event.as_ptr();
+    }
+
+    if kind != CGEventType::KeyDown {
+        return event.as_ptr();
+    }
+
+    let cg_event = unsafe { event.as_ref() };
+    let field = CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventKeycode);
+    let Ok(keycode) = u16::try_from(field) else {
+        return event.as_ptr();
+    };
+    let hotkey = Hotkey {
+        keycode,
+        mods: mods(CGEvent::flags(Some(cg_event))),
+    };
+
+    let Some(&command) = BINDS.read().unwrap().get(&hotkey) else {
+        return event.as_ptr();
+    };
+
+    emit(Event::Command(command));
+    ptr::null_mut()
+}
+
+// Arrow keys also carry the numeric-pad and fn flags, so only the four
+// modifiers take part in matching.
+fn mods(flags: CGEventFlags) -> u8 {
+    let mut mods = 0;
+    if flags.contains(CGEventFlags::MaskAlternate) {
+        mods |= MOD_ALT;
+    }
+    if flags.contains(CGEventFlags::MaskShift) {
+        mods |= MOD_SHIFT;
+    }
+    if flags.contains(CGEventFlags::MaskControl) {
+        mods |= MOD_CTRL;
+    }
+    if flags.contains(CGEventFlags::MaskCommand) {
+        mods |= MOD_CMD;
+    }
+    mods
+}
+
+fn observe_apps() {
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+
+    observe(&center, unsafe { NSWorkspaceDidLaunchApplicationNotification }, |app| {
+        if let Some(event) = launched(app) {
+            emit(event);
+        }
+    });
+    observe(
+        &center,
+        unsafe { NSWorkspaceDidTerminateApplicationNotification },
+        |app| {
+            emit(Event::AppTerminated {
+                pid: app.processIdentifier(),
+            });
+        },
+    );
+    observe(
+        &center,
+        unsafe { NSWorkspaceDidActivateApplicationNotification },
+        |app| {
+            emit(Event::AppActivated {
+                pid: app.processIdentifier(),
+            });
+        },
+    );
+}
+
+fn observe(center: &NSNotificationCenter, name: &NSNotificationName, handler: fn(&NSRunningApplication)) {
+    let block = RcBlock::new(move |note: NonNull<NSNotification>| {
+        if let Some(app) = running_app(unsafe { note.as_ref() }) {
+            handler(&app);
+        }
+    });
+
+    let token = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
+
+    // Observes for the whole process.
+    std::mem::forget(token);
+}
+
+fn running_app(note: &NSNotification) -> Option<Retained<NSRunningApplication>> {
+    let info = note.userInfo()?;
+    let app = info.objectForKey(unsafe { NSWorkspaceApplicationKey })?;
+    app.downcast::<NSRunningApplication>().ok()
+}
+
+fn announce_running_apps() {
+    for app in NSWorkspace::sharedWorkspace().runningApplications() {
+        if let Some(event) = launched(&app) {
+            emit(event);
+        }
+    }
+}
+
+fn launched(app: &NSRunningApplication) -> Option<Event> {
+    if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+        return None;
+    }
+
+    let pid = app.processIdentifier();
+    if pid == std::process::id().cast_signed() {
+        return None;
+    }
+
+    Some(Event::AppLaunched {
+        pid,
+        bundle_id: app.bundleIdentifier().map(|b| b.to_string()).unwrap_or_default(),
+    })
+}
+
+unsafe extern "C-unwind" fn on_display_change(
+    _display: CGDirectDisplayID,
+    flags: CGDisplayChangeSummaryFlags,
+    _user_info: *mut c_void,
+) {
+    if flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
+        return;
+    }
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        report_display(mtm);
+    }
+}
+
+/// Reports the menu-bar display in AX coordinates (origin top-left of that
+/// display, y down). AppKit's are bottom-left, y up.
+fn report_display(mtm: MainThreadMarker) {
+    let screens = NSScreen::screens(mtm);
+    let Some(primary) = screens.firstObject() else {
+        return;
+    };
+
+    let primary_height = primary.frame().size.height;
+    let flip = |r: CGRect| Rect {
+        x: r.origin.x,
+        y: primary_height - (r.origin.y + r.size.height),
+        w: r.size.width,
+        h: r.size.height,
+    };
+
+    emit(Event::Display(Display {
+        visible: flip(primary.visibleFrame()),
+        bounds: flip(primary.frame()),
+    }));
+}

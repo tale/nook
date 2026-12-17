@@ -1,0 +1,70 @@
+//! Events into the state task. Producers are the main run loop (hotkeys, app
+//! lifecycle, displays) and the per-app AX workers.
+
+use std::sync::OnceLock;
+
+use std::sync::mpsc::Sender;
+
+use crate::bsp::Rect;
+use crate::config::Command;
+
+/// The managed display in AX coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct Display {
+    /// Without the menu bar and Dock.
+    pub visible: Rect,
+    pub bounds: Rect,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    AppLaunched {
+        pid: i32,
+        bundle_id: String,
+    },
+    AppTerminated {
+        pid: i32,
+    },
+    AppActivated {
+        pid: i32,
+    },
+    AppHidden {
+        pid: i32,
+        is_hidden: bool,
+    },
+    WindowReady {
+        pid: i32,
+        wid: u32,
+        frame: Rect,
+        is_minimized: bool,
+    },
+    WindowGone {
+        wid: u32,
+    },
+    WindowMinimized {
+        wid: u32,
+        is_minimized: bool,
+    },
+    Focused {
+        wid: u32,
+    },
+    Display(Display),
+    /// The incoming windows of a switch to `target` are placed.
+    SwitchReady {
+        target: usize,
+    },
+    Command(Command),
+}
+
+static SENDER: OnceLock<Sender<Event>> = OnceLock::new();
+
+pub fn init(sender: Sender<Event>) {
+    let _ = SENDER.set(sender);
+}
+
+/// Never blocks, so it is safe from event-tap and AX callbacks.
+pub fn emit(event: Event) {
+    if let Some(sender) = SENDER.get() {
+        let _ = sender.send(event);
+    }
+}

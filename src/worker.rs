@@ -1,0 +1,467 @@
+//! One thread per app for every AX message to that app.
+//!
+//! AX calls block until the app answers, so each app gets its own queue: a
+//! hung app stalls its own worker and nothing else. The worker is also the
+//! only place that remembers where it put each window, so state can send the
+//! full desired placement on every change and unchanged windows cost nothing.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{LazyLock, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tracing::{debug, warn};
+
+use crate::ax::{self, CFTypeRef, Element, Observer};
+use crate::bsp::Rect;
+use crate::event::{Event, emit};
+
+// Apps answer AX only once their run loop is up, which can take seconds after
+// launch. Past this, setup waits for the app's next activation.
+const SETUP_RETRY: Duration = Duration::from_millis(250);
+const SETUP_ATTEMPTS: u32 = 20;
+
+// New windows often report no subrole and no frame for a few hundred ms.
+const READY_RETRY: Duration = Duration::from_millis(100);
+const READY_ATTEMPTS: u32 = 10;
+
+const ENHANCED_UI: &str = "AXEnhancedUserInterface";
+
+const APP_NOTIFICATIONS: [&str; 4] = [
+    ax::WINDOW_CREATED,
+    ax::FOCUSED_WINDOW_CHANGED,
+    ax::APPLICATION_HIDDEN,
+    ax::APPLICATION_SHOWN,
+];
+
+const WINDOW_NOTIFICATIONS: [&str; 3] = [
+    ax::ELEMENT_DESTROYED,
+    ax::WINDOW_MINIATURIZED,
+    ax::WINDOW_DEMINIATURIZED,
+];
+
+pub enum Job {
+    Track(Element),
+    QueryFocus,
+    Destroyed {
+        wid: u32,
+    },
+    Minimized {
+        wid: u32,
+        is_minimized: bool,
+    },
+    SetFrame {
+        wid: u32,
+        rect: Rect,
+    },
+    /// Moves a window to `(x, y)`, remembering its frame for `Show`.
+    Park {
+        wid: u32,
+        x: f64,
+        y: f64,
+    },
+    /// Puts a parked window back. Any other window is left alone.
+    Show {
+        wid: u32,
+    },
+    Focus {
+        wid: u32,
+    },
+    /// Answers once every job queued before it is done.
+    Flush(Sender<()>),
+}
+
+static WORKERS: LazyLock<Mutex<HashMap<i32, Sender<Job>>>> = LazyLock::new(Default::default);
+
+pub fn spawn(pid: i32) {
+    let Some(app) = Element::application(pid) else {
+        warn!(pid, "cannot create AX element");
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let worker = Worker {
+        pid,
+        app,
+        observer: None,
+        windows: HashMap::new(),
+        placed: HashMap::new(),
+        pending: Vec::new(),
+        setup_attempts: 0,
+        next_setup: Some(Instant::now()),
+    };
+
+    // Registered before the thread starts: its first notifications route
+    // through `send`.
+    WORKERS.lock().unwrap().insert(pid, tx);
+
+    let spawned = thread::Builder::new()
+        .name(format!("ax-{pid}"))
+        .spawn(move || worker.run(&rx));
+    if let Err(e) = spawned {
+        warn!(pid, "cannot spawn worker: {e}");
+        stop(pid);
+    }
+}
+
+/// Dropping the sender ends the worker once its queue drains.
+pub fn stop(pid: i32) {
+    WORKERS.lock().unwrap().remove(&pid);
+}
+
+pub fn send(pid: i32, job: Job) -> bool {
+    WORKERS.lock().unwrap().get(&pid).is_some_and(|tx| tx.send(job).is_ok())
+}
+
+/// What the worker last did to a window.
+#[derive(Clone, Copy)]
+enum Placed {
+    Frame(Rect),
+    Parked { restore: Rect, x: f64, y: f64 },
+}
+
+impl Placed {
+    fn on_screen(self) -> Rect {
+        match self {
+            Placed::Frame(rect) => rect,
+            Placed::Parked { restore, x, y } => Rect { x, y, ..restore },
+        }
+    }
+}
+
+enum Op {
+    Frame(Rect),
+    Park { x: f64, y: f64 },
+    Show,
+}
+
+struct Pending {
+    element: Element,
+    attempts: u32,
+    due: Instant,
+}
+
+enum Inspect {
+    Ready { wid: u32, frame: Rect, is_minimized: bool },
+    NotReady,
+    Ignore,
+}
+
+struct Worker {
+    pid: i32,
+    app: Element,
+    observer: Option<Observer>,
+    windows: HashMap<u32, Element>,
+    placed: HashMap<u32, Placed>,
+    pending: Vec<Pending>,
+    setup_attempts: u32,
+    next_setup: Option<Instant>,
+}
+
+impl Worker {
+    fn run(mut self, rx: &Receiver<Job>) {
+        loop {
+            let first = match self.next_deadline() {
+                Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                    Ok(job) => Some(job),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                },
+                None => match rx.recv() {
+                    Ok(job) => Some(job),
+                    Err(_) => break,
+                },
+            };
+
+            let jobs: Vec<Job> = first.into_iter().chain(rx.try_iter()).collect();
+            self.handle(jobs);
+            self.run_due();
+        }
+
+        debug!(pid = self.pid, "worker stopped");
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending.iter().map(|p| p.due).chain(self.next_setup).min()
+    }
+
+    fn handle(&mut self, jobs: Vec<Job>) {
+        // A slow app can fall several placements behind, and only the last
+        // one per window matters.
+        let mut ops: Vec<(u32, Op)> = Vec::new();
+        let mut flushes = Vec::new();
+
+        for job in jobs {
+            match job {
+                Job::Track(element) => self.track(element, 0),
+                Job::QueryFocus => self.query_focus(),
+                Job::Destroyed { wid } => {
+                    if self.windows.remove(&wid).is_some() {
+                        self.placed.remove(&wid);
+                        emit(Event::WindowGone { wid });
+                    }
+                }
+                Job::Minimized { wid, is_minimized } => {
+                    if self.windows.contains_key(&wid) {
+                        emit(Event::WindowMinimized { wid, is_minimized });
+                    }
+                }
+                Job::SetFrame { wid, rect } => queue(&mut ops, wid, Op::Frame(rect)),
+                Job::Park { wid, x, y } => queue(&mut ops, wid, Op::Park { x, y }),
+                Job::Show { wid } => queue(&mut ops, wid, Op::Show),
+                Job::Focus { wid } => self.focus(wid),
+                Job::Flush(tx) => flushes.push(tx),
+            }
+        }
+
+        self.apply(ops);
+        for tx in flushes {
+            let _ = tx.send(());
+        }
+    }
+
+    fn run_due(&mut self) {
+        let now = Instant::now();
+
+        if self.next_setup.is_some_and(|due| due <= now) {
+            self.next_setup = None;
+            self.setup();
+        }
+
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.due <= now);
+        self.pending = later;
+
+        for p in due {
+            self.track(p.element, p.attempts);
+        }
+    }
+
+    fn setup(&mut self) {
+        let Some(observer) = Observer::new(self.pid, on_notification) else {
+            warn!(pid = self.pid, "cannot create AX observer");
+            return;
+        };
+
+        for name in APP_NOTIFICATIONS {
+            match observer.add(&self.app, name, 0) {
+                Ok(()) => {}
+                Err(ax::AX_ERROR_CANNOT_COMPLETE) => {
+                    self.setup_attempts += 1;
+                    if self.setup_attempts < SETUP_ATTEMPTS {
+                        self.next_setup = Some(Instant::now() + SETUP_RETRY);
+                    }
+                    return;
+                }
+                Err(err) => debug!(pid = self.pid, name, err, "notification unsupported"),
+            }
+        }
+
+        observer.schedule();
+        self.observer = Some(observer);
+
+        for element in self.app.elements("AXWindows") {
+            self.track(element, 0);
+        }
+    }
+
+    fn track(&mut self, element: Element, attempts: u32) {
+        // Without an observer nothing would report this window's destruction.
+        // Setup rescans every window once it succeeds.
+        let Some(observer) = &self.observer else {
+            return;
+        };
+
+        match inspect(&element) {
+            Inspect::Ready {
+                wid,
+                frame,
+                is_minimized,
+            } => {
+                if self.windows.contains_key(&wid) {
+                    return;
+                }
+
+                for name in WINDOW_NOTIFICATIONS {
+                    let _ = observer.add(&element, name, wid as usize);
+                }
+
+                self.windows.insert(wid, element);
+                emit(Event::WindowReady {
+                    pid: self.pid,
+                    wid,
+                    frame,
+                    is_minimized,
+                });
+            }
+            Inspect::NotReady if attempts < READY_ATTEMPTS => self.pending.push(Pending {
+                element,
+                attempts: attempts + 1,
+                due: Instant::now() + READY_RETRY,
+            }),
+            Inspect::NotReady | Inspect::Ignore => {}
+        }
+    }
+
+    fn query_focus(&mut self) {
+        // Activation is the app's sign of life after setup gave up.
+        if self.observer.is_none() && self.next_setup.is_none() {
+            self.setup();
+        }
+
+        let Some(element) = self.app.element("AXFocusedWindow") else {
+            return;
+        };
+        let Some(wid) = element.window_id() else {
+            return;
+        };
+
+        // Catches windows whose readiness retries ran out.
+        if !self.windows.contains_key(&wid) {
+            self.track(element, 0);
+        }
+
+        emit(Event::Focused { wid });
+    }
+
+    fn focus(&self, wid: u32) {
+        let Some(element) = self.windows.get(&wid) else {
+            return;
+        };
+
+        self.app.set_bool("AXFrontmost", true);
+        element.set_bool("AXMain", true);
+        element.perform("AXRaise");
+    }
+
+    fn apply(&mut self, ops: Vec<(u32, Op)>) {
+        let mut is_enhanced = None;
+        for (wid, op) in ops {
+            self.apply_one(wid, op, &mut is_enhanced);
+        }
+
+        if is_enhanced == Some(true) {
+            self.app.set_bool(ENHANCED_UI, true);
+        }
+    }
+
+    fn apply_one(&mut self, wid: u32, op: Op, is_enhanced: &mut Option<bool>) {
+        let Some(element) = self.windows.get(&wid) else {
+            return;
+        };
+
+        // Most syncs change nothing, so no-ops return before any AX call.
+        let (target, current, next) = match (op, self.placed.get(&wid).copied()) {
+            (Op::Frame(rect), Some(Placed::Frame(now))) if now == rect => return,
+            (Op::Frame(rect), now) => (rect, now.map(Placed::on_screen), Placed::Frame(rect)),
+            (Op::Show, Some(now @ Placed::Parked { restore, .. })) => {
+                (restore, Some(now.on_screen()), Placed::Frame(restore))
+            }
+            (Op::Show, _) => return,
+            (Op::Park { x, y }, Some(Placed::Parked { x: px, y: py, .. })) if (px, py) == (x, y) => return,
+            (Op::Park { x, y }, Some(now @ Placed::Parked { restore, .. })) => (
+                Rect { x, y, ..restore },
+                Some(now.on_screen()),
+                Placed::Parked { restore, x, y },
+            ),
+            // The live frame, not the last one written: floating windows move.
+            (Op::Park { x, y }, _) => {
+                let Some(restore) = element.frame() else {
+                    return;
+                };
+                (
+                    Rect { x, y, ..restore },
+                    Some(restore),
+                    Placed::Parked { restore, x, y },
+                )
+            }
+        };
+
+        // Assistive apps turn enhanced UI on, and while it is on, apps animate
+        // every frame change and answer slowly. It is read once per batch,
+        // on the first real write.
+        if is_enhanced.is_none() {
+            let is_on = self.app.bool(ENHANCED_UI) == Some(true);
+            if is_on {
+                self.app.set_bool(ENHANCED_UI, false);
+            }
+            *is_enhanced = Some(is_on);
+        }
+
+        element.set_frame(target, current);
+        self.placed.insert(wid, next);
+    }
+}
+
+fn queue(ops: &mut Vec<(u32, Op)>, wid: u32, op: Op) {
+    ops.retain(|(w, _)| *w != wid);
+    ops.push((wid, op));
+}
+
+fn inspect(element: &Element) -> Inspect {
+    let Some(wid) = element.window_id() else {
+        return Inspect::NotReady;
+    };
+
+    match element.string("AXRole").as_deref() {
+        Some("AXWindow") => {}
+        Some(_) => return Inspect::Ignore,
+        None => return Inspect::NotReady,
+    }
+
+    // Dialogs, panels, and popovers stay unmanaged.
+    match element.string("AXSubrole").as_deref() {
+        Some("AXStandardWindow") => {}
+        None | Some("AXUnknown") => return Inspect::NotReady,
+        Some(_) => return Inspect::Ignore,
+    }
+
+    // Native fullscreen windows live in their own Space.
+    if element.bool("AXFullScreen") == Some(true) {
+        return Inspect::Ignore;
+    }
+
+    let Some(frame) = element.frame() else {
+        return Inspect::NotReady;
+    };
+
+    Inspect::Ready {
+        wid,
+        frame,
+        is_minimized: element.bool("AXMinimized") == Some(true),
+    }
+}
+
+// Runs on the main run loop: forward only, never message the app here. Every
+// notification goes through the app's worker so state sees a window's events
+// in the order the worker learned them. `refcon` is the window ID for window
+// notifications.
+unsafe extern "C" fn on_notification(_observer: CFTypeRef, element: CFTypeRef, name: CFTypeRef, refcon: *mut c_void) {
+    let Some(pid) = (unsafe { ax::element_pid(element) }) else {
+        return;
+    };
+    let name = unsafe { ax::cfstring(name) };
+    // App notifications carry no window, and 0 matches none.
+    let wid = u32::try_from(refcon.addr()).unwrap_or(0);
+
+    let job = match name.as_str() {
+        ax::WINDOW_CREATED => Job::Track(unsafe { Element::retain(element) }),
+        ax::FOCUSED_WINDOW_CHANGED => Job::QueryFocus,
+        ax::APPLICATION_HIDDEN => return emit(Event::AppHidden { pid, is_hidden: true }),
+        ax::APPLICATION_SHOWN => return emit(Event::AppHidden { pid, is_hidden: false }),
+        ax::ELEMENT_DESTROYED => Job::Destroyed { wid },
+        ax::WINDOW_MINIATURIZED => Job::Minimized {
+            wid,
+            is_minimized: true,
+        },
+        ax::WINDOW_DEMINIATURIZED => Job::Minimized {
+            wid,
+            is_minimized: false,
+        },
+        _ => return,
+    };
+    send(pid, job);
+}
