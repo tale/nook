@@ -15,13 +15,14 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCellImagePosition, NSImage,
-    NSRunningApplication, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWindow,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
+    NSApplicationDidResignActiveNotification, NSBackingStoreType, NSCellImagePosition, NSImage, NSRunningApplication,
+    NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
     NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
 };
-use objc2_core_foundation::{CFMachPort, CFRunLoop, CGRect, kCFRunLoopCommonModes};
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGRect, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback, CGEvent, CGEventField,
     CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -83,6 +84,7 @@ pub fn focus_anchor() {
     on_main(|_| {
         ANCHOR.with(|cell| {
             if let Some(window) = cell.get() {
+                set_stationary(window, false);
                 window.makeKeyAndOrderFront(None);
             }
         });
@@ -174,9 +176,32 @@ fn add_anchor(mtm: MainThreadMarker) {
     window.setHasShadow(false);
     window.setIgnoresMouseEvents(true);
     window.setExcludedFromWindowsMenu(true);
-    window.setCollectionBehavior(NSWindowCollectionBehavior::IgnoresCycle);
     window.orderBack(None);
+    set_stationary(&window, true);
     ANCHOR.with(|cell| cell.set(window).ok());
+
+    listen(
+        &NSNotificationCenter::defaultCenter(),
+        unsafe { NSApplicationDidResignActiveNotification },
+        |_| {
+            ANCHOR.with(|cell| {
+                if let Some(window) = cell.get() {
+                    set_stationary(window, true);
+                }
+            });
+        },
+    );
+}
+
+// Stationary keeps the anchor out of Mission Control, like the desktop, but
+// also keeps focusing it from leaving a full-screen Space. So it is
+// stationary only while nook is not in front.
+fn set_stationary(window: &NSWindow, is_stationary: bool) {
+    let mut behavior = NSWindowCollectionBehavior::IgnoresCycle;
+    if is_stationary {
+        behavior |= NSWindowCollectionBehavior::Stationary;
+    }
+    window.setCollectionBehavior(behavior);
 }
 
 fn add_status_item(mtm: MainThreadMarker) {
@@ -223,10 +248,7 @@ fn install_tap() {
     current.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
 
     // Lives for the whole process.
-    TAP.store(
-        objc2_core_foundation::CFRetained::into_raw(tap).as_ptr(),
-        Ordering::Release,
-    );
+    TAP.store(CFRetained::into_raw(tap).as_ptr(), Ordering::Release);
 }
 
 unsafe extern "C-unwind" fn on_event(
@@ -295,27 +317,27 @@ fn mods(flags: CGEventFlags) -> u8 {
 }
 
 fn observe_apps() {
-    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+    let app_center = NSNotificationCenter::defaultCenter();
 
-    // Carries no app, so it skips `observe`.
-    let space_changed = RcBlock::new(|_: NonNull<NSNotification>| emit(Event::SpaceChanged));
-    let token = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(NSWorkspaceActiveSpaceDidChangeNotification),
-            None,
-            None,
-            &space_changed,
-        )
-    };
-    std::mem::forget(token);
-
-    observe(&center, unsafe { NSWorkspaceDidLaunchApplicationNotification }, |app| {
-        if let Some(event) = launched(app) {
-            emit(event);
-        }
-    });
-    observe(
-        &center,
+    listen(
+        &workspace,
+        unsafe { NSWorkspaceActiveSpaceDidChangeNotification },
+        |_| {
+            emit(Event::SpaceChanged);
+        },
+    );
+    listen_app(
+        &workspace,
+        unsafe { NSWorkspaceDidLaunchApplicationNotification },
+        |app| {
+            if let Some(event) = launched(app) {
+                emit(event);
+            }
+        },
+    );
+    listen_app(
+        &workspace,
         unsafe { NSWorkspaceDidTerminateApplicationNotification },
         |app| {
             emit(Event::AppTerminated {
@@ -323,28 +345,47 @@ fn observe_apps() {
             });
         },
     );
-    observe(
-        &center,
+    // An app that turns regular after launch, such as a menu bar app opening
+    // a window, shows up here first. State ignores apps it already has.
+    listen_app(
+        &workspace,
         unsafe { NSWorkspaceDidActivateApplicationNotification },
         |app| {
+            if let Some(event) = launched(app) {
+                emit(event);
+            }
             emit(Event::AppActivated {
                 pid: app.processIdentifier(),
             });
         },
     );
+
+    // Dock and menu bar changes resize the usable area without a display
+    // reconfiguration.
+    listen(
+        &app_center,
+        unsafe { NSApplicationDidChangeScreenParametersNotification },
+        |_| {
+            if let Some(mtm) = MainThreadMarker::new() {
+                report_display(mtm);
+            }
+        },
+    );
 }
 
-fn observe(center: &NSNotificationCenter, name: &NSNotificationName, handler: fn(&NSRunningApplication)) {
-    let block = RcBlock::new(move |note: NonNull<NSNotification>| {
-        if let Some(app) = running_app(unsafe { note.as_ref() }) {
+/// Calls `handler` for every `name` posted, for the whole process.
+fn listen(center: &NSNotificationCenter, name: &NSNotificationName, handler: impl Fn(&NSNotification) + 'static) {
+    let block = RcBlock::new(move |note: NonNull<NSNotification>| handler(unsafe { note.as_ref() }));
+    let token = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
+    std::mem::forget(token);
+}
+
+fn listen_app(center: &NSNotificationCenter, name: &NSNotificationName, handler: fn(&NSRunningApplication)) {
+    listen(center, name, move |note| {
+        if let Some(app) = running_app(note) {
             handler(&app);
         }
     });
-
-    let token = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
-
-    // Observes for the whole process.
-    std::mem::forget(token);
 }
 
 fn running_app(note: &NSNotification) -> Option<Retained<NSRunningApplication>> {

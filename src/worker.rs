@@ -19,9 +19,11 @@ use crate::bsp::Rect;
 use crate::event::{Event, emit};
 
 // Apps answer AX only once their run loop is up, which can take seconds after
-// launch. Past this, setup waits for the app's next activation.
+// launch. Past the quick attempts, setup keeps trying slowly, and right away
+// when the app activates.
 const SETUP_RETRY: Duration = Duration::from_millis(250);
 const SETUP_ATTEMPTS: u32 = 20;
+const SETUP_SLOW_RETRY: Duration = Duration::from_secs(5);
 
 // New windows often report no subrole and no frame for a few hundred ms.
 const READY_RETRY: Duration = Duration::from_millis(100);
@@ -114,6 +116,7 @@ pub fn spawn(pid: i32) {
         observer: None,
         windows: HashMap::new(),
         placed: HashMap::new(),
+        landed: HashMap::new(),
         fullscreen: HashSet::new(),
         focused: None,
         is_mouse_down: false,
@@ -152,15 +155,6 @@ enum Placed {
     Parked { restore: Rect, x: f64, y: f64 },
 }
 
-impl Placed {
-    fn on_screen(self) -> Rect {
-        match self {
-            Placed::Frame(rect) => rect,
-            Placed::Parked { restore, x, y } => Rect { x, y, ..restore },
-        }
-    }
-}
-
 enum Op {
     Frame(Rect),
     Park { x: f64, y: f64 },
@@ -191,6 +185,9 @@ struct Worker {
     observer: Option<Observer>,
     windows: HashMap<u32, Element>,
     placed: HashMap<u32, Placed>,
+    /// Where windows ended up after a frame was written, which differs from
+    /// the frame when an app enforces a minimum size.
+    landed: HashMap<u32, Rect>,
     fullscreen: HashSet<u32>,
     focused: Option<u32>,
     is_mouse_down: bool,
@@ -316,9 +313,12 @@ impl Worker {
                 Ok(()) => {}
                 Err(ax::AX_ERROR_CANNOT_COMPLETE) => {
                     self.setup_attempts += 1;
-                    if self.setup_attempts < SETUP_ATTEMPTS {
-                        self.next_setup = Some(Instant::now() + SETUP_RETRY);
-                    }
+                    let delay = if self.setup_attempts < SETUP_ATTEMPTS {
+                        SETUP_RETRY
+                    } else {
+                        SETUP_SLOW_RETRY
+                    };
+                    self.next_setup = Some(Instant::now() + delay);
                     return;
                 }
                 Err(err) => debug!(pid = self.pid, name, err, "notification unsupported"),
@@ -379,8 +379,9 @@ impl Worker {
     }
 
     fn query_focus(&mut self) {
-        // Activation is the app's sign of life after setup gave up.
-        if self.observer.is_none() && self.next_setup.is_none() {
+        // Activation is a sign of life, so an unfinished setup runs now.
+        if self.observer.is_none() {
+            self.next_setup = None;
             self.setup();
         }
 
@@ -412,6 +413,7 @@ impl Worker {
     fn forget(&mut self, wid: u32) {
         if self.windows.remove(&wid).is_some() {
             self.placed.remove(&wid);
+            self.landed.remove(&wid);
             self.fullscreen.remove(&wid);
             emit(Event::WindowGone { wid });
         }
@@ -434,29 +436,26 @@ impl Worker {
     // moved itself, without a mouse drag, are never reported.
     fn report_dragged(&mut self) {
         for wid in std::mem::take(&mut self.dragged) {
-            let Some(Placed::Frame(placed)) = self.placed.get(&wid).copied() else {
+            if !matches!(self.placed.get(&wid), Some(Placed::Frame(_))) {
                 continue;
-            };
-            let Some(frame) = self.windows.get(&wid).and_then(Element::frame) else {
+            }
+            let (Some(landed), Some(frame)) = (
+                self.landed.get(&wid).copied(),
+                self.windows.get(&wid).and_then(Element::frame),
+            ) else {
                 continue;
             };
 
-            let is_moved = [
-                (frame.x, placed.x),
-                (frame.y, placed.y),
-                (frame.w, placed.w),
-                (frame.h, placed.h),
-            ]
-            .iter()
-            .any(|(now, then)| (now - then).abs() > DRAG_TOLERANCE);
-            if !is_moved {
+            let differs = |now: f64, then: f64| (now - then).abs() > DRAG_TOLERANCE;
+            let is_resize = differs(frame.w, landed.w) || differs(frame.h, landed.h);
+            if !is_resize && !differs(frame.x, landed.x) && !differs(frame.y, landed.y) {
                 continue;
             }
 
             // State answers with a placement, which must be written even if it
             // matches the last one.
             self.placed.remove(&wid);
-            emit(Event::WindowDragged { wid, frame });
+            emit(Event::WindowDragged { wid, frame, is_resize });
         }
     }
 
@@ -510,29 +509,21 @@ impl Worker {
         };
 
         // Most placements change nothing, so no-ops return before any AX call.
-        let (target, current, next) = match (op, self.placed.get(&wid).copied()) {
+        let (target, next) = match (op, self.placed.get(&wid).copied()) {
             (Op::Frame(rect), Some(Placed::Frame(now))) if now == rect => return,
-            (Op::Frame(rect), now) => (rect, now.map(Placed::on_screen), Placed::Frame(rect)),
-            (Op::Show, Some(now @ Placed::Parked { restore, .. })) => {
-                (restore, Some(now.on_screen()), Placed::Frame(restore))
-            }
+            (Op::Frame(rect), _) => (rect, Placed::Frame(rect)),
+            (Op::Show, Some(Placed::Parked { restore, .. })) => (restore, Placed::Frame(restore)),
             (Op::Show, _) => return,
             (Op::Park { x, y }, Some(Placed::Parked { x: px, y: py, .. })) if (px, py) == (x, y) => return,
-            (Op::Park { x, y }, Some(now @ Placed::Parked { restore, .. })) => (
-                Rect { x, y, ..restore },
-                Some(now.on_screen()),
-                Placed::Parked { restore, x, y },
-            ),
+            (Op::Park { x, y }, Some(Placed::Parked { restore, .. })) => {
+                (Rect { x, y, ..restore }, Placed::Parked { restore, x, y })
+            }
             // The live frame, not the last one written: floating windows move.
             (Op::Park { x, y }, _) => {
                 let Some(restore) = element.frame() else {
                     return;
                 };
-                (
-                    Rect { x, y, ..restore },
-                    Some(restore),
-                    Placed::Parked { restore, x, y },
-                )
+                (Rect { x, y, ..restore }, Placed::Parked { restore, x, y })
             }
         };
 
@@ -547,12 +538,20 @@ impl Worker {
             *is_enhanced = Some(is_on);
         }
 
-        element.set_frame(target, current);
+        // Live, not cached: the user or macOS may have moved the window since.
+        element.set_frame(target, element.frame());
         self.placed.insert(wid, next);
+        if matches!(next, Placed::Frame(_)) {
+            self.landed.insert(wid, element.frame().unwrap_or(target));
+        }
     }
 }
 
+// Show adds nothing to a frame queued before it.
 fn queue(ops: &mut Vec<(u32, Op)>, wid: u32, op: Op) {
+    if matches!(op, Op::Show) && ops.iter().any(|(w, o)| *w == wid && matches!(o, Op::Frame(_))) {
+        return;
+    }
     ops.retain(|(w, _)| *w != wid);
     ops.push((wid, op));
 }
@@ -612,8 +611,8 @@ fn is_small_by_design(element: &Element) -> bool {
     element.bool("AXModal") == Some(true) || !element.is_settable("AXSize") || !can_go_fullscreen
 }
 
-// Runs on the main run loop: forward only, never message the app here. Every
-// notification goes through the app's worker so state sees a window's events
+// Runs on the main run loop: forward only, never message the app here. Window
+// notifications go through the app's worker so state sees a window's events
 // in the order the worker learned them. `refcon` is the window ID for window
 // notifications.
 unsafe extern "C" fn on_notification(_observer: CFTypeRef, element: CFTypeRef, name: CFTypeRef, refcon: *mut c_void) {

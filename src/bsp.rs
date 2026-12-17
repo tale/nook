@@ -184,8 +184,9 @@ impl Tree {
 
     /// Applies a mouse drag that left `wid` at `frame`. A resize moves the
     /// nearest divider on each side that changed, and a move swaps it with
-    /// the window under `point`.
-    pub fn drag(&mut self, wid: u32, frame: Rect, point: (f64, f64), area: Rect, gap: f64) {
+    /// the window under `point`. Which it was comes from the window, since one
+    /// with a minimum size never matches its tile.
+    pub fn drag(&mut self, wid: u32, frame: Rect, is_resize: bool, point: (f64, f64), area: Rect, gap: f64) {
         let rects = self.layout(area, gap);
         let Some(&(_, old)) = rects.iter().find(|&&(w, _)| w == wid) else {
             return;
@@ -194,16 +195,14 @@ impl Tree {
             return;
         };
 
-        let changed = |new: f64, old: f64| ((new - old).abs() > EDGE_TOLERANCE).then_some(new);
-        let mut edges = Edges {
-            left: changed(frame.x, old.x),
-            right: changed(frame.max_x(), old.max_x()),
-            top: changed(frame.y, old.y),
-            bottom: changed(frame.max_y(), old.max_y()),
-        };
-
-        let is_resize = changed(frame.w, old.w).is_some() || changed(frame.h, old.h).is_some();
         if is_resize {
+            let changed = |new: f64, old: f64| ((new - old).abs() > EDGE_TOLERANCE).then_some(new);
+            let mut edges = Edges {
+                left: changed(frame.x, old.x),
+                right: changed(frame.max_x(), old.max_x()),
+                top: changed(frame.y, old.y),
+                bottom: changed(frame.max_y(), old.max_y()),
+            };
             root.fit(wid, area, gap, &mut edges);
             return;
         }
@@ -588,7 +587,7 @@ mod tests {
             w: 300.0,
             ..rect_of(&tree, 1)
         };
-        tree.drag(1, dragged, (0.0, 0.0), AREA, 0.0);
+        tree.drag(1, dragged, true, (0.0, 0.0), AREA, 0.0);
         assert_eq!(rect_of(&tree, 1).w, 300.0);
         assert_eq!(rect_of(&tree, 2).x, 300.0);
 
@@ -598,7 +597,7 @@ mod tests {
             x: 500.0,
             ..rect_of(&tree, 1)
         };
-        tree.drag(1, moved, (target.x + 10.0, target.y + 10.0), AREA, 0.0);
+        tree.drag(1, moved, false, (target.x + 10.0, target.y + 10.0), AREA, 0.0);
         assert_eq!(rect_of(&tree, 1), target);
     }
 

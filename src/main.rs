@@ -45,10 +45,6 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    event::init(tx);
-    quit_on_signal();
-
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("nook=info")))
         .with_ansi(std::io::stdout().is_terminal())
@@ -64,6 +60,12 @@ fn run() -> Result<(), String> {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+
+    // Until here a signal just ends nook. From here it quits cleanly, which
+    // must be set up before any other thread starts.
+    let (tx, rx) = std::sync::mpsc::channel();
+    event::init(tx);
+    quit_on_signal();
 
     let config = Config::load()?;
     runloop::set_binds(config.binds.clone());

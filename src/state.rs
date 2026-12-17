@@ -25,6 +25,15 @@ const SWITCH_PARK_DEADLINE: Duration = Duration::from_millis(200);
 // How long to wait for workers to put parked windows back before exiting.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
+// A window this close to the bottom-right corner was parked by a run of nook
+// that crashed.
+const STRANDED_MARGIN: f64 = 100.0;
+
+// After the focused window or its app goes away, macOS picks a replacement on
+// its own, from any app. Its focus report arrives within this, and must not
+// switch workspace.
+const REPLACEMENT_GRACE: Duration = Duration::from_secs(1);
+
 #[allow(clippy::struct_excessive_bools, reason = "independent flags, any mix is valid")]
 struct Window {
     pid: i32,
@@ -45,6 +54,11 @@ impl Window {
 
     fn is_tiled(&self) -> bool {
         self.is_visible() && !self.is_floating && !self.is_fullscreen
+    }
+
+    /// A full-screen window has a Space of its own to stay in.
+    fn is_sticky(&self) -> bool {
+        self.is_sticky && self.is_floating && !self.is_fullscreen
     }
 }
 
@@ -69,11 +83,10 @@ pub struct State {
     workspaces: Vec<Workspace>,
     active: usize,
     /// The app in front, the only one whose focus changes can switch
-    /// workspace.
+    /// workspace. Set when nook focuses, ahead of macOS saying so.
     frontmost: Option<i32>,
-    /// The app whose focused window just closed. Its next focus report is
-    /// macOS picking a replacement, which must not switch workspace.
-    closed: Option<i32>,
+    /// When the focused window or its app last went away.
+    focus_lost: Option<Instant>,
     /// Where the mouse was last released, the drop point of a drag.
     mouse_up: (f64, f64),
     /// Set until the incoming windows of a switch are placed. Nothing parks
@@ -91,7 +104,7 @@ impl State {
             workspaces: (0..WORKSPACE_COUNT).map(|_| Workspace::default()).collect(),
             active: 0,
             frontmost: None,
-            closed: None,
+            focus_lost: None,
             mouse_up: (0.0, 0.0),
             switching_to: None,
         }
@@ -125,12 +138,16 @@ impl State {
                 self.reconcile();
             }
             Event::AppHidden { pid, is_hidden } => {
+                let had_focus = is_hidden && self.has_focus_here(pid);
                 if let Some(app) = self.apps.get_mut(&pid) {
                     app.is_hidden = is_hidden;
                 }
                 let affected = self.windows_where(|w| w.pid == pid);
                 for wid in affected {
                     self.update(wid, |w| w.is_hidden = is_hidden);
+                }
+                if had_focus {
+                    self.refocus();
                 }
             }
             Event::WindowReady {
@@ -142,15 +159,10 @@ impl State {
                 is_dialog,
             } => self.on_window_ready(pid, wid, frame, is_minimized, is_fullscreen, is_dialog),
             Event::WindowGone { wid } => {
-                let closed = self.windows.get(&wid).map(|w| w.pid);
                 let was_focused = self.workspaces[self.active].focused == Some(wid);
                 self.forget(wid);
-
-                // macOS focuses the app's next window, which may be parked
-                // on another workspace.
                 if was_focused {
-                    self.closed = closed;
-                    self.focus_here();
+                    self.refocus();
                 }
             }
             Event::WindowMinimized { wid, is_minimized } => self.update(wid, |w| w.is_minimized = is_minimized),
@@ -162,7 +174,7 @@ impl State {
                 }
                 self.reconcile();
             }
-            Event::WindowDragged { wid, frame } => self.on_dragged(wid, frame),
+            Event::WindowDragged { wid, frame, is_resize } => self.on_dragged(wid, frame, is_resize),
             Event::MouseDown => {
                 for &pid in self.apps.keys() {
                     worker::send(pid, Job::MouseDown);
@@ -212,9 +224,13 @@ impl State {
             return;
         }
 
+        let had_focus = self.has_focus_here(pid);
         worker::stop(pid);
         for wid in self.windows_where(|w| w.pid == pid) {
             self.forget(wid);
+        }
+        if had_focus {
+            self.refocus();
         }
     }
 
@@ -234,20 +250,27 @@ impl State {
             return;
         };
 
-        // The origin, not the center: a parked window's center is off-screen,
-        // and a window parked before a crash must still be picked up.
-        if !display.bounds.contains((frame.x, frame.y)) {
+        // A parked window's center is off-screen, and a window hanging off the
+        // top or left edge has its origin off-screen.
+        let center = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
+        if !display.bounds.contains((frame.x, frame.y)) && !display.bounds.contains(center) {
             debug!(wid, "window is on another display; leaving it alone");
             return;
         }
 
+        let is_stranded =
+            frame.x >= display.bounds.max_x() - STRANDED_MARGIN && frame.y >= display.bounds.max_y() - STRANDED_MARGIN;
         let rule = self.config.rule_for(&app.bundle_id);
+        let is_floating = is_dialog || rule.is_some_and(|r| r.float || r.sticky);
         let window = Window {
             pid,
+            // Parked on another workspace, a stranded floating window would
+            // remember the corner as its home, so it ignores its rule.
             workspace: rule
                 .and_then(|r| r.workspace)
+                .filter(|_| !(is_stranded && is_floating))
                 .map_or(self.active, |n| usize::from(n) - 1),
-            is_floating: is_dialog || rule.is_some_and(|r| r.float || r.sticky),
+            is_floating,
             is_sticky: rule.is_some_and(|r| r.sticky),
             is_minimized,
             is_hidden: app.is_hidden,
@@ -260,6 +283,13 @@ impl State {
         if is_tiled {
             self.tile(wid, workspace);
         }
+
+        // `Show` only puts back windows this run parked, and tiled ones get a
+        // frame anyway.
+        if is_stranded && is_floating {
+            let rect = centered(frame, display.visible);
+            worker::send(pid, Job::SetFrame { wid, rect });
+        }
     }
 
     fn on_focused(&mut self, wid: u32) {
@@ -271,7 +301,7 @@ impl State {
 
         // Background apps report focus too, for example when nook moves their
         // windows, and following those would jump between workspaces.
-        let is_replacement = self.closed.take_if(|&mut p| p == pid).is_some();
+        let is_replacement = self.focus_lost.is_some_and(|t| t.elapsed() < REPLACEMENT_GRACE);
         if workspace == self.active || !window.is_visible() || self.frontmost != Some(pid) || is_replacement {
             return;
         }
@@ -287,7 +317,7 @@ impl State {
         }
     }
 
-    fn on_dragged(&mut self, wid: u32, frame: Rect) {
+    fn on_dragged(&mut self, wid: u32, frame: Rect, is_resize: bool) {
         let Some(display) = self.display else {
             return;
         };
@@ -297,7 +327,8 @@ impl State {
             return;
         }
 
-        ws.tree.drag(wid, frame, self.mouse_up, area, self.config.gaps);
+        ws.tree
+            .drag(wid, frame, is_resize, self.mouse_up, area, self.config.gaps);
     }
 
     fn on_command(&mut self, command: Command) {
@@ -367,15 +398,15 @@ impl State {
             return;
         }
 
-        let is_sticky = |w: &Window| w.is_sticky && w.is_floating;
         let sticky_focus = self.workspaces[self.active]
             .focused
-            .filter(|wid| self.windows.get(wid).is_some_and(is_sticky));
-        for wid in self.windows_where(is_sticky) {
+            .filter(|wid| self.windows.get(wid).is_some_and(Window::is_sticky));
+        for wid in self.windows_where(Window::is_sticky) {
             self.update(wid, |w| w.workspace = target);
         }
-        // A focused sticky window comes along, so keep it focused.
-        if sticky_focus.is_some() {
+        // A focused sticky window comes along, so it keeps focus, unless the
+        // switch follows focus to another window.
+        if should_focus && sticky_focus.is_some() {
             self.workspaces[target].focused = sticky_focus;
         }
 
@@ -413,7 +444,7 @@ impl State {
         let Some(wid) = self.workspaces[self.active].focused else {
             return;
         };
-        if self.windows.get(&wid).is_some_and(|w| w.is_sticky && w.is_floating) {
+        if self.windows.get(&wid).is_some_and(Window::is_sticky) {
             return;
         }
 
@@ -492,10 +523,26 @@ impl State {
     /// takes focus, so typing reaches no hidden window, and macOS leaves a
     /// full-screen Space for the desktop.
     fn focus_here(&mut self) {
-        match self.focus_candidate(self.active) {
-            Some(wid) => self.focus(wid),
-            None => runloop::focus_anchor(),
+        if let Some(wid) = self.focus_candidate(self.active) {
+            self.focus(wid);
+            return;
         }
+
+        self.frontmost = None;
+        runloop::focus_anchor();
+    }
+
+    // After the focused window or its app went away.
+    fn refocus(&mut self) {
+        self.focus_lost = Some(Instant::now());
+        self.focus_here();
+    }
+
+    fn has_focus_here(&self, pid: i32) -> bool {
+        self.workspaces[self.active]
+            .focused
+            .and_then(|wid| self.windows.get(&wid))
+            .is_some_and(|w| w.pid == pid)
     }
 
     fn focus(&mut self, wid: u32) {
@@ -503,6 +550,9 @@ impl State {
             return;
         };
 
+        // Its activation arrives later, and the app in front until then must
+        // not pull focus back.
+        self.frontmost = Some(window.pid);
         self.workspaces[window.workspace].focused = Some(wid);
         worker::send(window.pid, Job::Focus { wid });
     }
@@ -523,6 +573,7 @@ impl State {
             .or_else(|| self.windows.keys().copied().find(is_fullscreen))
             .or_else(|| ws.focused.filter(is_here))
             .or_else(|| ws.tree.windows().first().copied())
+            .or_else(|| self.windows.keys().copied().find(is_here))
     }
 
     fn focused_tiled(&self) -> Option<u32> {
@@ -610,6 +661,16 @@ impl State {
 
         info!("bye");
         std::process::exit(0);
+    }
+}
+
+fn centered(frame: Rect, area: Rect) -> Rect {
+    let (w, h) = (frame.w.min(area.w), frame.h.min(area.h));
+    Rect {
+        x: (area.x + (area.w - w) / 2.0).round(),
+        y: (area.y + (area.h - h) / 2.0).round(),
+        w,
+        h,
     }
 }
 
@@ -771,11 +832,48 @@ mod tests {
         state.handle(Event::SwitchReady { target: 0 });
         assert_eq!(state.workspaces[0].focused, Some(30));
 
+        // Following Cmd-Tab focuses where it lands, not the sticky window.
+        ready(&mut state, 2, 20);
+        state.handle(Event::AppActivated { pid: 2 });
+        state.handle(Event::Focused { wid: 20 });
+        assert_eq!(state.workspaces[1].focused, Some(20));
+
+        // Full screen, it stays in its own Space.
+        state.handle(Event::WindowFullscreen {
+            wid: 30,
+            is_fullscreen: true,
+        });
+        state.handle(Event::Command(Command::Workspace(1)));
+        assert_eq!(state.windows[&30].workspace, 1);
+
         // Tiled, it stays put like any other.
-        state.handle(Event::Command(Command::Float));
+        state.handle(Event::WindowFullscreen {
+            wid: 30,
+            is_fullscreen: false,
+        });
         state.handle(Event::Command(Command::Workspace(2)));
-        state.handle(Event::SwitchReady { target: 1 });
+        state.handle(Event::Focused { wid: 30 });
+        state.handle(Event::Command(Command::Float));
+        state.handle(Event::Command(Command::Workspace(1)));
+        state.handle(Event::SwitchReady { target: 0 });
         assert_eq!(places(&state)[&30], Place::Park);
+    }
+
+    #[test]
+    fn hiding_the_front_app_does_not_follow_the_app_macos_picks() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 2, 20);
+        state.handle(Event::AppActivated { pid: 1 });
+        state.handle(Event::Focused { wid: 10 });
+
+        state.handle(Event::AppHidden {
+            pid: 1,
+            is_hidden: true,
+        });
+        state.handle(Event::AppActivated { pid: 2 });
+        state.handle(Event::Focused { wid: 20 });
+        assert_eq!(state.active, 0);
     }
 
     #[test]
@@ -850,10 +948,17 @@ mod tests {
 
         state.handle(Event::WindowGone { wid: 11 });
         assert_eq!(state.workspaces[0].focused, Some(10));
+
+        // A floating window is better than none.
+        state.handle(Event::Command(Command::Float));
+        ready(&mut state, 1, 12);
+        state.handle(Event::Focused { wid: 12 });
+        state.handle(Event::WindowGone { wid: 12 });
+        assert_eq!(state.workspaces[0].focused, Some(10));
     }
 
     #[test]
-    fn a_replacement_after_close_does_not_follow_but_cmd_backtick_does() {
+    fn a_replacement_after_close_does_not_follow_but_cmd_tab_does() {
         let mut state = state();
         ready(&mut state, 1, 10);
         ready(&mut state, 1, 11);
@@ -865,6 +970,9 @@ mod tests {
         state.handle(Event::Focused { wid: 11 });
         assert_eq!(state.active, 0);
 
+        // Nothing was left here, so nook took focus. Later, the grace is over.
+        state.focus_lost = None;
+        state.handle(Event::AppActivated { pid: 1 });
         state.handle(Event::Focused { wid: 11 });
         assert_eq!(state.active, 1);
     }

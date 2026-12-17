@@ -2,7 +2,6 @@
 //! lifecycle, Spaces, displays), the per-app AX workers, and the signal waiter.
 
 use std::sync::OnceLock;
-
 use std::sync::mpsc::Sender;
 
 use crate::bsp::Rect;
@@ -63,6 +62,7 @@ pub enum Event {
     WindowDragged {
         wid: u32,
         frame: Rect,
+        is_resize: bool,
     },
     MouseDown,
     /// The cursor position is in AX coordinates.
