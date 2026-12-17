@@ -27,7 +27,9 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback, CGEvent, CGEventField,
     CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSPoint, NSRect, NSSize, NSString,
+};
 use tracing::{error, info, warn};
 
 use crate::ax::Element;
@@ -67,7 +69,7 @@ pub fn run(mtm: MainThreadMarker) -> ! {
     add_anchor(mtm);
     std::thread::spawn(watch_secure_input);
 
-    report_display(mtm);
+    report_displays(mtm);
     install_tap();
     observe_apps();
     announce_running_apps();
@@ -367,7 +369,7 @@ fn observe_apps() {
         unsafe { NSApplicationDidChangeScreenParametersNotification },
         |_| {
             if let Some(mtm) = MainThreadMarker::new() {
-                report_display(mtm);
+                report_displays(mtm);
             }
         },
     );
@@ -436,28 +438,38 @@ unsafe extern "C-unwind" fn on_display_change(
     }
 
     if let Some(mtm) = MainThreadMarker::new() {
-        report_display(mtm);
+        report_displays(mtm);
     }
 }
 
-/// Reports the menu-bar display in AX coordinates (origin top-left of that
+/// Reports every display in AX coordinates (origin top-left of the main
 /// display, y down). AppKit's are bottom-left, y up.
-fn report_display(mtm: MainThreadMarker) {
+fn report_displays(mtm: MainThreadMarker) {
     let screens = NSScreen::screens(mtm);
-    let Some(primary) = screens.firstObject() else {
+    let Some(main) = screens.firstObject() else {
         return;
     };
 
-    let primary_height = primary.frame().size.height;
+    let main_height = main.frame().size.height;
     let flip = |r: CGRect| Rect {
         x: r.origin.x,
-        y: primary_height - (r.origin.y + r.size.height),
+        y: main_height - (r.origin.y + r.size.height),
         w: r.size.width,
         h: r.size.height,
     };
 
-    emit(Event::Display(Display {
-        visible: flip(primary.visibleFrame()),
-        bounds: flip(primary.frame()),
-    }));
+    let key = NSString::from_str("NSScreenNumber");
+    let displays = screens
+        .iter()
+        .filter_map(|screen| {
+            let number = screen.deviceDescription().objectForKey(&key)?;
+            let id = number.downcast::<NSNumber>().ok()?.unsignedIntValue();
+            Some(Display {
+                id,
+                visible: flip(screen.visibleFrame()),
+                bounds: flip(screen.frame()),
+            })
+        })
+        .collect();
+    emit(Event::Displays(displays));
 }

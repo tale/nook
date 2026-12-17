@@ -1,5 +1,6 @@
-//! Config: gaps, hotkeys, and app rules. The built-in config.toml is the
-//! base. The user's file overrides gaps and hotkeys and adds rules.
+//! Config: gaps, hotkeys, app rules, and display homes. The built-in
+//! config.toml is the base. The user's file overrides gaps, hotkeys, and
+//! display homes, and adds rules.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -32,6 +33,8 @@ pub enum Command {
     Send(u8),
     Float,
     Fullscreen,
+    /// Gives the focused workspace a new home: the next display.
+    MoveWorkspaceToDisplay,
     Balance,
     ToggleSplit,
     Reload,
@@ -56,6 +59,9 @@ pub struct Config {
     pub gaps: f64,
     pub binds: HashMap<Hotkey, Command>,
     pub rules: Vec<Rule>,
+    /// Workspaces whose home is the secondary display. The rest live on the
+    /// main one.
+    pub secondary: Vec<u8>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +72,14 @@ struct File {
     bind: BTreeMap<String, String>,
     #[serde(default)]
     rule: Vec<Rule>,
+    display: Option<DisplayHomes>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisplayHomes {
+    #[serde(default)]
+    secondary: Vec<u8>,
 }
 
 impl Config {
@@ -88,6 +102,7 @@ impl Config {
             gaps: 0.0,
             binds: HashMap::new(),
             rules: Vec::new(),
+            secondary: Vec::new(),
         };
         // Covered by a test, so a failure here is a broken build, not bad input.
         config.apply(DEFAULT_CONFIG).expect("built-in config parses");
@@ -110,12 +125,19 @@ impl Config {
                 return Err(format!("rule for {}: workspace must be 1-{WORKSPACE_COUNT}", rule.app));
             }
         }
+        let secondary = file.display.map(|d| d.secondary);
+        if secondary.iter().flatten().any(|n| !(1..=WORKSPACE_COUNT).contains(n)) {
+            return Err(format!("display: workspaces must be 1-{WORKSPACE_COUNT}"));
+        }
 
         if let Some(gaps) = file.gaps {
             self.gaps = gaps.max(0.0);
         }
         self.binds.extend(binds);
         self.rules.extend(file.rule);
+        if let Some(secondary) = secondary {
+            self.secondary = secondary;
+        }
         Ok(())
     }
 
@@ -148,6 +170,7 @@ fn parse_command(text: &str) -> Option<Command> {
         ("send", Some(n)) => Command::Send(parse_workspace(n)?),
         ("float", None) => Command::Float,
         ("fullscreen", None) => Command::Fullscreen,
+        ("move-workspace-to-display", None) => Command::MoveWorkspaceToDisplay,
         ("balance", None) => Command::Balance,
         ("toggle-split", None) => Command::ToggleSplit,
         ("reload", None) => Command::Reload,
@@ -298,6 +321,7 @@ mod tests {
             "[bind]\n\"alt-h\" = \"focus sideways\"",
             "[bind]\n\"alt-h\" = \"workspace 10\"",
             "[[rule]]\napp = \"x\"\nworkspace = 0",
+            "[display]\nsecondary = [10]",
             "bogus = 1",
             "gaps = 9\n[bind]\n\"alt-h\" = \"nope\"",
         ];

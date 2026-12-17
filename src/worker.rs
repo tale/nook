@@ -84,11 +84,16 @@ pub enum Job {
         wid: u32,
         rect: Rect,
     },
-    /// Moves a window to `(x, y)`, remembering its frame for `Show`.
+    /// Hides a window in `corner`, remembering its frame for `Show`.
     Park {
         wid: u32,
-        x: f64,
-        y: f64,
+        corner: Corner,
+    },
+    /// Moves a window from one display to the same spot on another.
+    Relocate {
+        wid: u32,
+        from: Rect,
+        to: Rect,
     },
     /// Puts a parked window back. Any other window is left alone.
     Show {
@@ -99,6 +104,22 @@ pub enum Job {
     },
     /// Answers once every job queued before it is done.
     Flush(Sender<()>),
+}
+
+/// A display corner that a parked window hangs off so all but a sliver is
+/// off-screen: its left edge at `x`, or its right edge when `is_left`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corner {
+    pub x: f64,
+    pub y: f64,
+    pub is_left: bool,
+}
+
+impl Corner {
+    pub fn place(self, frame: Rect) -> Rect {
+        let x = if self.is_left { self.x - frame.w } else { self.x };
+        Rect { x, y: self.y, ..frame }
+    }
 }
 
 static WORKERS: LazyLock<Mutex<HashMap<i32, Sender<Job>>>> = LazyLock::new(Default::default);
@@ -152,12 +173,12 @@ pub fn send(pid: i32, job: Job) -> bool {
 #[derive(Clone, Copy)]
 enum Placed {
     Frame(Rect),
-    Parked { restore: Rect, x: f64, y: f64 },
+    Parked { restore: Rect, corner: Corner },
 }
 
 enum Op {
     Frame(Rect),
-    Park { x: f64, y: f64 },
+    Park(Corner),
     Show,
 }
 
@@ -265,9 +286,10 @@ impl Worker {
                 }
                 Job::Rescan => self.rescan(&mut to_check),
                 Job::SetFrame { wid, rect } => queue(&mut ops, wid, Op::Frame(rect)),
-                Job::Park { wid, x, y } => queue(&mut ops, wid, Op::Park { x, y }),
+                Job::Park { wid, corner } => queue(&mut ops, wid, Op::Park(corner)),
                 Job::Show { wid } => queue(&mut ops, wid, Op::Show),
                 Job::Focus { wid } => self.focus(wid),
+                Job::Relocate { wid, from, to } => self.relocate(wid, from, to),
                 Job::Flush(tx) => flushes.push(tx),
             }
         }
@@ -482,6 +504,30 @@ impl Worker {
         emit(Event::WindowFullscreen { wid, is_fullscreen });
     }
 
+    fn relocate(&mut self, wid: u32, from: Rect, to: Rect) {
+        let map = |frame: Rect| Rect {
+            x: (to.x + (frame.x - from.x) / from.w * to.w).round(),
+            y: (to.y + (frame.y - from.y) / from.h * to.h).round(),
+            ..frame
+        };
+
+        // A parked window moves where `Show` puts it back.
+        if let Some(Placed::Parked { restore, corner }) = self.placed.get(&wid).copied() {
+            let restore = map(restore);
+            self.placed.insert(wid, Placed::Parked { restore, corner });
+            return;
+        }
+
+        let Some(element) = self.windows.get(&wid) else {
+            return;
+        };
+        if let Some(frame) = element.frame() {
+            let moved = map(frame);
+            element.set_position(moved.x, moved.y);
+            self.placed.remove(&wid);
+        }
+    }
+
     fn focus(&self, wid: u32) {
         let Some(element) = self.windows.get(&wid) else {
             return;
@@ -514,16 +560,16 @@ impl Worker {
             (Op::Frame(rect), _) => (rect, Placed::Frame(rect)),
             (Op::Show, Some(Placed::Parked { restore, .. })) => (restore, Placed::Frame(restore)),
             (Op::Show, _) => return,
-            (Op::Park { x, y }, Some(Placed::Parked { x: px, y: py, .. })) if (px, py) == (x, y) => return,
-            (Op::Park { x, y }, Some(Placed::Parked { restore, .. })) => {
-                (Rect { x, y, ..restore }, Placed::Parked { restore, x, y })
+            (Op::Park(corner), Some(Placed::Parked { corner: now, .. })) if now == corner => return,
+            (Op::Park(corner), Some(Placed::Parked { restore, .. })) => {
+                (corner.place(restore), Placed::Parked { restore, corner })
             }
             // The live frame, not the last one written: floating windows move.
-            (Op::Park { x, y }, _) => {
+            (Op::Park(corner), _) => {
                 let Some(restore) = element.frame() else {
                     return;
                 };
-                (Rect { x, y, ..restore }, Placed::Parked { restore, x, y })
+                (corner.place(restore), Placed::Parked { restore, corner })
             }
         };
 

@@ -34,6 +34,16 @@ impl Rect {
         px >= self.x && px < self.max_x() && py >= self.y && py < self.max_y()
     }
 
+    pub fn overlap_area(self, other: Rect) -> f64 {
+        let w = overlap(self.x, self.max_x(), other.x, other.max_x()).max(0.0);
+        let h = overlap(self.y, self.max_y(), other.y, other.max_y()).max(0.0);
+        w * h
+    }
+
+    pub fn center(self) -> (f64, f64) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+
     fn round(self) -> Rect {
         Rect {
             x: self.x.round(),
@@ -159,21 +169,7 @@ impl Tree {
     pub fn neighbor(&self, wid: u32, dir: Dir, area: Rect) -> Option<u32> {
         let rects = self.layout(area, 0.0);
         let &(_, cur) = rects.iter().find(|&&(w, _)| w == wid)?;
-
-        rects
-            .iter()
-            .filter(|&&(w, _)| w != wid)
-            .filter_map(|&(w, r)| {
-                let (distance, overlap) = match dir {
-                    Dir::Left => (cur.x - r.max_x(), overlap(cur.y, cur.max_y(), r.y, r.max_y())),
-                    Dir::Right => (r.x - cur.max_x(), overlap(cur.y, cur.max_y(), r.y, r.max_y())),
-                    Dir::Up => (cur.y - r.max_y(), overlap(cur.x, cur.max_x(), r.x, r.max_x())),
-                    Dir::Down => (r.y - cur.max_y(), overlap(cur.x, cur.max_x(), r.x, r.max_x())),
-                };
-                (distance >= -EDGE_TOLERANCE && overlap > 0.0).then_some((w, distance, overlap))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)))
-            .map(|(w, _, _)| w)
+        nearest(cur, dir, rects.into_iter().filter(|&(w, _)| w != wid))
     }
 
     pub fn swap(&mut self, a: u32, b: u32) {
@@ -238,6 +234,24 @@ impl Tree {
             root.toggle_parent(wid);
         }
     }
+}
+
+/// The candidate nearest to `cur` in `dir` that overlaps it on the other
+/// axis, the most overlap breaking ties.
+pub fn nearest<T>(cur: Rect, dir: Dir, candidates: impl IntoIterator<Item = (T, Rect)>) -> Option<T> {
+    candidates
+        .into_iter()
+        .filter_map(|(item, r)| {
+            let (distance, overlap) = match dir {
+                Dir::Left => (cur.x - r.max_x(), overlap(cur.y, cur.max_y(), r.y, r.max_y())),
+                Dir::Right => (r.x - cur.max_x(), overlap(cur.y, cur.max_y(), r.y, r.max_y())),
+                Dir::Up => (cur.y - r.max_y(), overlap(cur.x, cur.max_x(), r.x, r.max_x())),
+                Dir::Down => (r.y - cur.max_y(), overlap(cur.x, cur.max_x(), r.x, r.max_x())),
+            };
+            (distance >= -EDGE_TOLERANCE && overlap > 0.0).then_some((item, distance, overlap))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)))
+        .map(|(item, _, _)| item)
 }
 
 impl Node {

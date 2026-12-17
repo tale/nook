@@ -1,5 +1,5 @@
-# Built-in config. ~/.config/nook/config.toml layers over it: its gaps and
-# hotkeys override these, and its rules are added.
+# Built-in config. ~/.config/nook/config.toml layers over it: its gaps,
+# hotkeys, and display list override these, and its rules are added.
 #
 # Hotkeys are modifiers (alt, shift, ctrl, cmd) and one key joined by `-`.
 # Keys use US layout names: a-z, 0-9, left/right/up/down, return, space, tab,
@@ -7,7 +7,8 @@
 # leftbracket, rightbracket, backslash, delete.
 #
 # Commands: focus/move/resize <left|right|up|down>, workspace <1-9>,
-# send <1-9>, float, fullscreen, balance, toggle-split, reload, quit.
+# send <1-9>, float, fullscreen, balance, toggle-split,
+# move-workspace-to-display, reload, quit.
 #
 # Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
 # float its windows, send them to a workspace, or make them sticky, floating
@@ -18,6 +19,17 @@
 #   sticky = true
 
 gaps = 4
+
+# Each display shows one workspace, and each workspace has a home display
+# that `workspace <n>` shows it on. Workspaces live on the main display, the
+# one with the menu bar, unless listed here:
+#
+#   [display]
+#   secondary = [3, 6]
+#
+# `move-workspace-to-display` moves the focused workspace's home to the next
+# display until nook restarts. A workspace whose display is unplugged shows on
+# the main one and goes back when the display returns.
 
 [bind]
 "alt-h" = "focus left"
@@ -55,6 +67,7 @@ gaps = 4
 "alt-shift-8" = "send 8"
 "alt-shift-9" = "send 9"
 
+"alt-shift-tab" = "move-workspace-to-display"
 "alt-shift-space" = "float"
 "alt-f" = "fullscreen"
 "alt-e" = "toggle-split"

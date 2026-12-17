@@ -1,6 +1,9 @@
 //! All window-manager state, owned by the state thread. Each event changes the
 //! model, then `plan` sends every visible window's desired placement to its
 //! app's worker, which skips whatever is already true.
+//!
+//! Each display shows one workspace. Every workspace has a home display that
+//! it always shows on, so the layout of workspaces across displays stays put.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver};
@@ -10,11 +13,11 @@ use std::time::{Duration, Instant};
 use objc2_core_graphics::{CGWindowListCreate, CGWindowListOption};
 use tracing::{debug, info, warn};
 
-use crate::bsp::{Dir, Rect, Tree};
+use crate::bsp::{self, Dir, Rect, Tree};
 use crate::config::{Command, Config, WORKSPACE_COUNT};
 use crate::event::{Display, Event, emit};
 use crate::runloop;
-use crate::worker::{self, Job};
+use crate::worker::{self, Corner, Job};
 
 const RESIZE_STEP: f64 = 0.05;
 
@@ -25,14 +28,14 @@ const SWITCH_PARK_DEADLINE: Duration = Duration::from_millis(200);
 // How long to wait for workers to put parked windows back before exiting.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
-// A window this close to the bottom-right corner was parked by a run of nook
-// that crashed.
+// A window this close to its display's parking spot was parked by a run of
+// nook that crashed.
 const STRANDED_MARGIN: f64 = 100.0;
 
-// After the focused window or its app goes away, macOS picks a replacement on
-// its own, from any app. Its focus report arrives within this, and must not
+// After nook moves focus, reports about other windows for this long are stale,
+// or macOS picking a replacement for a window that went away, and must not
 // switch workspace.
-const REPLACEMENT_GRACE: Duration = Duration::from_secs(1);
+const FOCUS_SETTLE: Duration = Duration::from_secs(1);
 
 #[allow(clippy::struct_excessive_bools, reason = "independent flags, any mix is valid")]
 struct Window {
@@ -68,6 +71,11 @@ struct App {
     is_hidden: bool,
 }
 
+struct Screen {
+    display: Display,
+    workspace: usize,
+}
+
 #[derive(Default)]
 struct Workspace {
     tree: Tree,
@@ -77,7 +85,11 @@ struct Workspace {
 
 pub struct State {
     config: Config,
-    display: Option<Display>,
+    /// The main display first, then left to right.
+    screens: Vec<Screen>,
+    /// Homes given at runtime, by display ID. They outlive their display
+    /// being unplugged, so its workspaces go back when it returns.
+    homes: HashMap<usize, u32>,
     apps: HashMap<i32, App>,
     windows: HashMap<u32, Window>,
     workspaces: Vec<Workspace>,
@@ -85,8 +97,8 @@ pub struct State {
     /// The app in front, the only one whose focus changes can switch
     /// workspace. Set when nook focuses, ahead of macOS saying so.
     frontmost: Option<i32>,
-    /// When the focused window or its app last went away.
-    focus_lost: Option<Instant>,
+    /// The window nook last focused, none for its anchor, and when.
+    last_focus: Option<(Option<u32>, Instant)>,
     /// Where the mouse was last released, the drop point of a drag.
     mouse_up: (f64, f64),
     /// Set until the incoming windows of a switch are placed. Nothing parks
@@ -98,13 +110,14 @@ impl State {
     pub fn new(config: Config) -> State {
         State {
             config,
-            display: None,
+            screens: Vec::new(),
+            homes: HashMap::new(),
             apps: HashMap::new(),
             windows: HashMap::new(),
             workspaces: (0..WORKSPACE_COUNT).map(|_| Workspace::default()).collect(),
             active: 0,
             frontmost: None,
-            focus_lost: None,
+            last_focus: None,
             mouse_up: (0.0, 0.0),
             switching_to: None,
         }
@@ -147,7 +160,7 @@ impl State {
                     self.update(wid, |w| w.is_hidden = is_hidden);
                 }
                 if had_focus {
-                    self.refocus();
+                    self.focus_here();
                 }
             }
             Event::WindowReady {
@@ -162,17 +175,30 @@ impl State {
                 let was_focused = self.workspaces[self.active].focused == Some(wid);
                 self.forget(wid);
                 if was_focused {
-                    self.refocus();
+                    self.focus_here();
                 }
             }
-            Event::WindowMinimized { wid, is_minimized } => self.update(wid, |w| w.is_minimized = is_minimized),
-            Event::WindowFullscreen { wid, is_fullscreen } => self.update(wid, |w| w.is_fullscreen = is_fullscreen),
+            Event::WindowMinimized { wid, is_minimized } => {
+                let was_focused = self.workspaces[self.active].focused == Some(wid);
+                self.update(wid, |w| w.is_minimized = is_minimized);
+                if is_minimized && was_focused {
+                    self.focus_here();
+                }
+            }
+            Event::WindowFullscreen { wid, is_fullscreen } => {
+                self.update(wid, |w| w.is_fullscreen = is_fullscreen);
+                // Back on the desktop, it must not be left parked.
+                if !is_fullscreen && self.windows.get(&wid).is_some_and(|w| w.workspace == self.active) {
+                    self.show(self.active);
+                }
+            }
             Event::Focused { wid } => self.on_focused(wid),
             Event::SpaceChanged => {
                 for &pid in self.apps.keys() {
                     worker::send(pid, Job::Rescan);
                 }
                 self.reconcile();
+                self.follow_space();
             }
             Event::WindowDragged { wid, frame, is_resize } => self.on_dragged(wid, frame, is_resize),
             Event::MouseDown => {
@@ -188,7 +214,7 @@ impl State {
                 // A click can close a window without focusing it first.
                 self.reconcile();
             }
-            Event::Display(display) => self.display = Some(display),
+            Event::Displays(displays) => self.on_displays(displays),
             Event::SwitchReady { target } => {
                 if self.switching_to == Some(target) {
                     self.switching_to = None;
@@ -207,6 +233,156 @@ impl State {
         {
             self.report_when_placed(target);
         }
+    }
+
+    fn on_displays(&mut self, mut displays: Vec<Display>) {
+        // Left to right after the main one, so `secondary` is the leftmost.
+        if let Some(others) = displays.get_mut(1..) {
+            others.sort_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x));
+        }
+        let before: HashMap<u32, usize> = self.screens.iter().map(|s| (s.display.id, s.workspace)).collect();
+        // Workspaces are filled in below.
+        self.screens = displays
+            .into_iter()
+            .map(|display| Screen { display, workspace: 0 })
+            .collect();
+
+        // The focused workspace stays in view, unless it is off in a
+        // full-screen Space, and every other display keeps what it showed if
+        // it still lives there.
+        let keeps_active = before.is_empty() || before.values().any(|&ws| ws == self.active);
+        let mut taken = Vec::new();
+        for screen in 0..self.screens.len() {
+            let previous = before.get(&self.screens[screen].display.id).copied();
+            let workspace = [keeps_active.then_some(self.active), previous]
+                .into_iter()
+                .flatten()
+                .find(|&ws| self.home(ws) == screen && !taken.contains(&ws))
+                .unwrap_or_else(|| self.pick(screen, &taken));
+            self.screens[screen].workspace = workspace;
+            taken.push(workspace);
+        }
+
+        if keeps_active
+            && !taken.contains(&self.active)
+            && let Some(screen) = self.screens.first()
+        {
+            self.set_active(screen.workspace);
+        }
+
+        let layout: Vec<(u32, usize)> = self.screens.iter().map(|s| (s.display.id, s.workspace + 1)).collect();
+        info!(?layout, "displays");
+    }
+
+    /// A workspace for `screen` to show: one that lives there, or else the
+    /// last empty one, which then lives there.
+    fn pick(&mut self, screen: usize, taken: &[usize]) -> usize {
+        let free: Vec<usize> = (0..self.workspaces.len()).filter(|ws| !taken.contains(ws)).collect();
+        if let Some(&ws) = free.iter().find(|&&ws| self.home(ws) == screen) {
+            return ws;
+        }
+
+        let is_empty = |ws: usize| !self.windows.values().any(|w| w.workspace == ws);
+        let Some(&ws) = free
+            .iter()
+            .rev()
+            .find(|&&ws| is_empty(ws) && self.home(ws) == 0)
+            .or(free.last())
+        else {
+            return self.active;
+        };
+        self.homes.insert(ws, self.screens[screen].display.id);
+        ws
+    }
+
+    /// The screen a workspace shows on: where it was moved, else where config
+    /// puts it, else the main one, also while its own is unplugged.
+    fn home(&self, workspace: usize) -> usize {
+        let moved = self
+            .homes
+            .get(&workspace)
+            .and_then(|&id| self.screens.iter().position(|s| s.display.id == id));
+        let is_secondary =
+            self.screens.len() > 1 && self.config.secondary.iter().any(|&n| usize::from(n) == workspace + 1);
+        moved.unwrap_or(usize::from(is_secondary))
+    }
+
+    fn shown_on(&self, workspace: usize) -> Option<usize> {
+        self.screens.iter().position(|s| s.workspace == workspace)
+    }
+
+    fn area_of(&self, workspace: usize) -> Option<Rect> {
+        let screen = self.screens.get(self.home(workspace))?;
+        Some(screen.display.visible.inset(self.config.gaps))
+    }
+
+    /// The screen under a window's top-left, top-right, or center. A window
+    /// parked off a right corner has only its top-left on screen, one off a
+    /// left corner only its top-right, and one hanging off the top or left
+    /// edge maybe only its center.
+    fn screen_at(&self, frame: Rect) -> Option<usize> {
+        [(frame.x, frame.y), (frame.max_x() - 1.0, frame.y), frame.center()]
+            .into_iter()
+            .find_map(|point| self.screens.iter().position(|s| s.display.bounds.contains(point)))
+    }
+
+    /// Where `screen` parks windows: the corner that leaves the least of a
+    /// parked window over other displays, bottom ones first. A window hangs
+    /// down from the top corners, along the side.
+    fn corner(&self, screen: usize) -> Corner {
+        let bounds = self.screens[screen].display.bounds;
+        // As big as any window is likely to be.
+        let size = self
+            .screens
+            .iter()
+            .map(|s| s.display.bounds.w.max(s.display.bounds.h))
+            .fold(0.0, f64::max);
+        let window = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: size,
+            h: size,
+        };
+
+        let corners = [bounds.max_y() - 1.0, bounds.y].into_iter().flat_map(|y| {
+            [
+                Corner {
+                    x: bounds.max_x() - 1.0,
+                    y,
+                    is_left: false,
+                },
+                Corner {
+                    x: bounds.x + 1.0,
+                    y,
+                    is_left: true,
+                },
+            ]
+        });
+        let covered = |corner: &Corner| {
+            let parked = corner.place(window);
+            self.screens
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != screen)
+                .map(|(_, s)| s.display.bounds.overlap_area(parked))
+                .sum::<f64>()
+        };
+        corners
+            .min_by(|a, b| covered(a).total_cmp(&covered(b)))
+            .expect("four corners")
+    }
+
+    /// Sticky windows come along, so they are always on the active workspace.
+    fn set_active(&mut self, workspace: usize) {
+        if workspace == self.active {
+            return;
+        }
+        for wid in self.windows_where(Window::is_sticky) {
+            self.update(wid, |w| w.workspace = workspace);
+        }
+        self.active = workspace;
+        runloop::show_workspace(workspace + 1);
+        info!("workspace {}", workspace + 1);
     }
 
     fn on_app_launched(&mut self, pid: i32, bundle_id: String, is_hidden: bool) {
@@ -230,7 +406,7 @@ impl State {
             self.forget(wid);
         }
         if had_focus {
-            self.refocus();
+            self.focus_here();
         }
     }
 
@@ -246,20 +422,15 @@ impl State {
         if self.windows.contains_key(&wid) {
             return;
         }
-        let (Some(display), Some(app)) = (self.display, self.apps.get(&pid)) else {
+        let Some(app) = self.apps.get(&pid) else {
+            return;
+        };
+        let Some(screen) = self.screen_at(frame).or_else(|| self.shown_on(self.active)) else {
             return;
         };
 
-        // A parked window's center is off-screen, and a window hanging off the
-        // top or left edge has its origin off-screen.
-        let center = (frame.x + frame.w / 2.0, frame.y + frame.h / 2.0);
-        if !display.bounds.contains((frame.x, frame.y)) && !display.bounds.contains(center) {
-            debug!(wid, "window is on another display; leaving it alone");
-            return;
-        }
-
-        let is_stranded =
-            frame.x >= display.bounds.max_x() - STRANDED_MARGIN && frame.y >= display.bounds.max_y() - STRANDED_MARGIN;
+        let parked = self.corner(screen).place(frame);
+        let is_stranded = (frame.x - parked.x).abs() < STRANDED_MARGIN && (frame.y - parked.y).abs() < STRANDED_MARGIN;
         let rule = self.config.rule_for(&app.bundle_id);
         let is_floating = is_dialog || rule.is_some_and(|r| r.float || r.sticky);
         let window = Window {
@@ -269,7 +440,7 @@ impl State {
             workspace: rule
                 .and_then(|r| r.workspace)
                 .filter(|_| !(is_stranded && is_floating))
-                .map_or(self.active, |n| usize::from(n) - 1),
+                .map_or(self.screens[screen].workspace, |n| usize::from(n) - 1),
             is_floating,
             is_sticky: rule.is_some_and(|r| r.sticky),
             is_minimized,
@@ -287,7 +458,7 @@ impl State {
         // `Show` only puts back windows this run parked, and tiled ones get a
         // frame anyway.
         if is_stranded && is_floating {
-            let rect = centered(frame, display.visible);
+            let rect = centered(frame, self.screens[screen].display.visible);
             worker::send(pid, Job::SetFrame { wid, rect });
         }
     }
@@ -299,36 +470,96 @@ impl State {
         let (pid, workspace) = (window.pid, window.workspace);
         self.workspaces[workspace].focused = Some(wid);
 
-        // Background apps report focus too, for example when nook moves their
-        // windows, and following those would jump between workspaces.
-        let is_replacement = self.focus_lost.is_some_and(|t| t.elapsed() < REPLACEMENT_GRACE);
-        if workspace == self.active || !window.is_visible() || self.frontmost != Some(pid) || is_replacement {
+        // Only the front app's own focus changes count. Background apps report
+        // focus too, for example when nook moves their windows, and so do apps
+        // right after nook moves focus.
+        let is_settling = self
+            .last_focus
+            .is_some_and(|(target, at)| target != Some(wid) && at.elapsed() < FOCUS_SETTLE);
+        if workspace == self.active || !window.is_visible() || self.frontmost != Some(pid) || is_settling {
             return;
         }
 
-        // Cmd-Tab, Cmd-`, or a Dock click reached a window, and its app has
-        // nothing on this workspace: follow it there.
-        let has_window_here = self
-            .windows
-            .values()
-            .any(|w| w.pid == pid && w.workspace == self.active && w.is_visible());
-        if !has_window_here {
+        // Cmd-Tab, Cmd-`, a click, or Mission Control reached a window on
+        // another workspace: follow it there. A full-screen one is in its own
+        // Space, so the desktop stays as it is.
+        if window.is_fullscreen {
+            self.set_active(workspace);
+        } else {
             self.switch_to(workspace, false);
         }
     }
 
+    /// After a Space change, the workspace in view is active: a full-screen
+    /// window's, or else the one the desktop shows.
+    fn follow_space(&mut self) {
+        let on_screen = window_ids(CGWindowListOption::OptionOnScreenOnly);
+        // Each display can be in a full-screen Space, and the one in front
+        // is where focus is.
+        let fullscreen = self
+            .windows
+            .iter()
+            .filter(|&(wid, w)| w.is_fullscreen && on_screen.contains(wid))
+            .min_by_key(|(_, w)| self.frontmost != Some(w.pid))
+            .map(|(_, w)| w.workspace);
+        if let Some(workspace) = fullscreen {
+            self.set_active(workspace);
+            return;
+        }
+
+        if self.shown_on(self.active).is_none()
+            && let Some(screen) = self.screens.get(self.home(self.active))
+        {
+            self.set_active(screen.workspace);
+        }
+    }
+
     fn on_dragged(&mut self, wid: u32, frame: Rect, is_resize: bool) {
-        let Some(display) = self.display else {
+        let Some(from) = self.windows.get(&wid).map(|w| w.workspace) else {
             return;
         };
-        let area = self.area(display);
-        let ws = &mut self.workspaces[self.active];
+        let ws = &self.workspaces[from];
         if !ws.tree.contains(wid) || ws.zoomed.is_some() {
             return;
         }
 
-        ws.tree
-            .drag(wid, frame, is_resize, self.mouse_up, area, self.config.gaps);
+        let point = self.mouse_up;
+        let dropped_on = self
+            .screens
+            .iter()
+            .find(|s| s.display.bounds.contains(point))
+            .map(|s| s.workspace);
+        if !is_resize
+            && let Some(target) = dropped_on
+            && target != from
+        {
+            self.move_to_display(wid, target, point);
+            return;
+        }
+
+        let Some(area) = self.area_of(from) else {
+            return;
+        };
+        let gaps = self.config.gaps;
+        self.workspaces[from]
+            .tree
+            .drag(wid, frame, is_resize, point, area, gaps);
+    }
+
+    /// Moves a tiled window to the workspace another display shows, next to
+    /// the window at `point`.
+    fn move_to_display(&mut self, wid: u32, target: usize, point: (f64, f64)) {
+        if let Some(area) = self.area_of(target) {
+            let ws = &mut self.workspaces[target];
+            let under = ws.tree.layout(area, 0.0).into_iter().find(|(_, r)| r.contains(point));
+            if let Some((near, _)) = under {
+                ws.focused = Some(near);
+            }
+        }
+
+        self.update(wid, |w| w.workspace = target);
+        self.set_active(target);
+        self.focus(wid);
     }
 
     fn on_command(&mut self, command: Command) {
@@ -347,6 +578,7 @@ impl State {
                     self.update(wid, |w| w.is_floating = !w.is_floating);
                 }
             }
+            Command::MoveWorkspaceToDisplay => self.move_workspace_to_next_display(),
             Command::Fullscreen => {
                 if let Some(wid) = self.focused_tiled() {
                     let ws = &mut self.workspaces[self.active];
@@ -366,58 +598,124 @@ impl State {
     }
 
     fn focus_dir(&mut self, dir: Dir) {
-        let Some(display) = self.display else {
+        let Some(area) = self.area_of(self.active) else {
             return;
         };
 
         let tree = &self.workspaces[self.active].tree;
         let next = match self.focused_tiled() {
-            Some(wid) => tree.neighbor(wid, dir, self.area(display)),
+            Some(wid) => tree.neighbor(wid, dir, area),
             None => tree.windows().first().copied(),
         };
-
         if let Some(next) = next {
             self.focus(next);
+            return;
+        }
+
+        // Past the edge of the display, focus goes to the next one.
+        if let Some(screen) = self.screen_toward(dir) {
+            self.set_active(self.screens[screen].workspace);
+            self.focus_here();
         }
     }
 
     fn move_dir(&mut self, dir: Dir) {
-        let (Some(display), Some(wid)) = (self.display, self.focused_tiled()) else {
+        let (Some(area), Some(wid)) = (self.area_of(self.active), self.focused_tiled()) else {
             return;
         };
 
-        let area = self.area(display);
         let tree = &mut self.workspaces[self.active].tree;
         if let Some(other) = tree.neighbor(wid, dir, area) {
             tree.swap(wid, other);
+            return;
+        }
+
+        if let Some(screen) = self.screen_toward(dir) {
+            let target = self.screens[screen].workspace;
+            self.update(wid, |w| w.workspace = target);
+            self.set_active(target);
+            self.focus(wid);
         }
     }
 
+    fn screen_toward(&self, dir: Dir) -> Option<usize> {
+        let from = self.shown_on(self.active)?;
+        let others = self
+            .screens
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != from)
+            .map(|(i, s)| (i, s.display.bounds));
+        bsp::nearest(self.screens[from].display.bounds, dir, others)
+    }
+
+    /// Gives the focused workspace the next display as its home. The display
+    /// it leaves shows another workspace that lives there.
+    fn move_workspace_to_next_display(&mut self) {
+        let Some(from) = self.shown_on(self.active) else {
+            return;
+        };
+        let to = (from + 1) % self.screens.len();
+        if to == from {
+            return;
+        }
+
+        // Floating windows keep their spot relative to the display.
+        let relocate = |wid| Job::Relocate {
+            wid,
+            from: self.screens[from].display.visible,
+            to: self.screens[to].display.visible,
+        };
+        let is_moving = |w: &Window| w.workspace == self.active && w.is_floating && w.is_visible() && !w.is_sticky();
+        for wid in self.windows_where(is_moving) {
+            worker::send(self.windows[&wid].pid, relocate(wid));
+        }
+
+        self.homes.insert(self.active, self.screens[to].display.id);
+        self.screens[to].workspace = self.active;
+        let taken: Vec<usize> = self.screens.iter().map(|s| s.workspace).collect();
+        self.screens[from].workspace = self.pick(from, &taken);
+        self.switching_to = Some(self.active);
+    }
+
     fn switch_to(&mut self, target: usize, should_focus: bool) {
-        if target == self.active || target >= self.workspaces.len() {
+        if target == self.active || target >= self.workspaces.len() || self.screens.is_empty() {
             return;
         }
 
         let sticky_focus = self.workspaces[self.active]
             .focused
             .filter(|wid| self.windows.get(wid).is_some_and(Window::is_sticky));
-        for wid in self.windows_where(Window::is_sticky) {
-            self.update(wid, |w| w.workspace = target);
-        }
-        // A focused sticky window comes along, so it keeps focus, unless the
-        // switch follows focus to another window.
-        if should_focus && sticky_focus.is_some() {
-            self.workspaces[target].focused = sticky_focus;
+
+        // Focusing a full-screen window takes macOS to its Space, so the
+        // desktop keeps what it shows for swiping back to.
+        let is_fullscreen_focus = self
+            .focus_candidate(target)
+            .is_some_and(|wid| self.windows[&wid].is_fullscreen);
+        if !(should_focus && is_fullscreen_focus) {
+            self.show(target);
         }
 
-        self.active = target;
-        self.switching_to = Some(target);
+        self.set_active(target);
         if should_focus {
+            // A focused sticky window came along, so it keeps focus.
+            if sticky_focus.is_some() {
+                self.workspaces[target].focused = sticky_focus;
+            }
             self.focus_here();
         }
+    }
 
-        runloop::show_workspace(target + 1);
-        info!("workspace {}", target + 1);
+    /// Shows a workspace on its home display, hiding whatever that one
+    /// showed.
+    fn show(&mut self, workspace: usize) {
+        let screen = self.home(workspace);
+        if let Some(s) = self.screens.get_mut(screen)
+            && s.workspace != workspace
+        {
+            s.workspace = workspace;
+            self.switching_to = Some(workspace);
+        }
     }
 
     /// Emits `SwitchReady` once every app with a window on `target` has
@@ -458,6 +756,9 @@ impl State {
             Ok(config) => {
                 runloop::set_binds(config.binds.clone());
                 self.config = config;
+                // Display homes may have changed.
+                let displays = self.screens.iter().map(|s| s.display).collect();
+                self.on_displays(displays);
                 info!("config reloaded");
             }
             Err(e) => warn!("config reload failed: {e}"),
@@ -502,11 +803,10 @@ impl State {
     }
 
     fn tile(&mut self, wid: u32, workspace: usize) {
-        let Some(display) = self.display else {
+        let Some(area) = self.area_of(workspace) else {
             return;
         };
 
-        let area = self.area(display);
         let ws = &mut self.workspaces[workspace];
         ws.tree.insert(wid, ws.focused, area);
     }
@@ -529,13 +829,8 @@ impl State {
         }
 
         self.frontmost = None;
+        self.last_focus = Some((None, Instant::now()));
         runloop::focus_anchor();
-    }
-
-    // After the focused window or its app went away.
-    fn refocus(&mut self) {
-        self.focus_lost = Some(Instant::now());
-        self.focus_here();
     }
 
     fn has_focus_here(&self, pid: i32) -> bool {
@@ -549,12 +844,20 @@ impl State {
         let Some(window) = self.windows.get(&wid) else {
             return;
         };
+        let (pid, workspace) = (window.pid, window.workspace);
+
+        // From a full-screen Space, the workspace may not be on its display
+        // yet, and focus would land in a parked window.
+        if !window.is_fullscreen && !window.is_sticky() {
+            self.show(workspace);
+        }
 
         // Its activation arrives later, and the app in front until then must
         // not pull focus back.
-        self.frontmost = Some(window.pid);
-        self.workspaces[window.workspace].focused = Some(wid);
-        worker::send(window.pid, Job::Focus { wid });
+        self.frontmost = Some(pid);
+        self.last_focus = Some((Some(wid), Instant::now()));
+        self.workspaces[workspace].focused = Some(wid);
+        worker::send(pid, Job::Focus { wid });
     }
 
     /// A full-screen window comes first: focusing it is what takes macOS to
@@ -584,22 +887,18 @@ impl State {
     /// Every visible window's target: its tile, back on screen if it floats
     /// on the active workspace, or the corner if it belongs elsewhere.
     fn plan(&self) -> Vec<(i32, Job)> {
-        let Some(display) = self.display else {
-            return Vec::new();
-        };
+        let mut frames = HashMap::new();
+        for screen in &self.screens {
+            let area = screen.display.visible.inset(self.config.gaps);
+            let ws = &self.workspaces[screen.workspace];
+            for (wid, rect) in ws.tree.layout(area, self.config.gaps) {
+                frames.insert(wid, if ws.zoomed == Some(wid) { area } else { rect });
+            }
+        }
 
-        let area = self.area(display);
-        let ws = &self.workspaces[self.active];
-        let frames: HashMap<u32, Rect> = ws
-            .tree
-            .layout(area, self.config.gaps)
-            .into_iter()
-            .map(|(wid, rect)| (wid, if ws.zoomed == Some(wid) { area } else { rect }))
-            .collect();
-
-        // macOS clamps windows moved fully off-screen, so parked windows sit
-        // in the bottom-right corner with a sliver showing.
-        let (x, y) = (display.bounds.max_x() - 1.0, display.bounds.max_y() - 1.0);
+        // macOS clamps windows moved fully off-screen, so parked windows hang
+        // off a corner of their home display with a sliver showing.
+        let corners: Vec<Corner> = (0..self.screens.len()).map(|s| self.corner(s)).collect();
         let may_park = self.switching_to.is_none();
 
         let mut jobs = Vec::new();
@@ -610,8 +909,10 @@ impl State {
 
             let job = match frames.get(&wid) {
                 Some(&rect) => Job::SetFrame { wid, rect },
-                None if window.workspace == self.active => Job::Show { wid },
-                None if may_park => Job::Park { wid, x, y },
+                None if window.is_sticky() || self.shown_on(window.workspace).is_some() => Job::Show { wid },
+                None if may_park && let Some(&corner) = corners.get(self.home(window.workspace)) => {
+                    Job::Park { wid, corner }
+                }
                 None => continue,
             };
             jobs.push((window.pid, job));
@@ -622,22 +923,16 @@ impl State {
     /// Forgets windows the window server no longer has. Close notifications
     /// get lost, and a lost one would leave an empty tile for good.
     fn reconcile(&self) {
-        let Some(list) = CGWindowListCreate(CGWindowListOption::OptionAll, 0) else {
+        let alive = window_ids(CGWindowListOption::OptionAll);
+        if alive.is_empty() {
             return;
-        };
-        let alive: HashSet<u32> = (0..list.count())
-            .filter_map(|i| u32::try_from(unsafe { list.value_at_index(i) }.addr()).ok())
-            .collect();
+        }
 
         for (&wid, window) in &self.windows {
             if !alive.contains(&wid) {
                 worker::send(window.pid, Job::Destroyed { wid });
             }
         }
-    }
-
-    fn area(&self, display: Display) -> Rect {
-        display.visible.inset(self.config.gaps)
     }
 
     fn windows_where(&self, pred: impl Fn(&Window) -> bool) -> Vec<u32> {
@@ -662,6 +957,15 @@ impl State {
         info!("bye");
         std::process::exit(0);
     }
+}
+
+fn window_ids(option: CGWindowListOption) -> HashSet<u32> {
+    let Some(list) = CGWindowListCreate(option, 0) else {
+        return HashSet::new();
+    };
+    (0..list.count())
+        .filter_map(|i| u32::try_from(unsafe { list.value_at_index(i) }.addr()).ok())
+        .collect()
 }
 
 fn centered(frame: Rect, area: Rect) -> Rect {
@@ -733,10 +1037,7 @@ mod tests {
         });
 
         let mut state = State::new(config);
-        state.handle(Event::Display(Display {
-            visible: SCREEN,
-            bounds: SCREEN,
-        }));
+        state.handle(Event::Displays(vec![main()]));
         for (pid, bundle_id) in [(1, "one"), (2, "two"), (3, "sticky")] {
             let app = App {
                 bundle_id: bundle_id.into(),
@@ -745,6 +1046,55 @@ mod tests {
             state.apps.insert(pid, app);
         }
         state
+    }
+
+    fn main() -> Display {
+        Display {
+            id: 1,
+            visible: SCREEN,
+            bounds: SCREEN,
+        }
+    }
+
+    // A portrait display left of the main one, reaching above and below it.
+    const SIDE: Rect = Rect {
+        x: -600.0,
+        y: -200.0,
+        w: 600.0,
+        h: 1000.0,
+    };
+
+    fn side() -> Display {
+        Display {
+            id: 2,
+            visible: SIDE,
+            bounds: SIDE,
+        }
+    }
+
+    fn ready_at(state: &mut State, pid: i32, wid: u32, x: f64, y: f64) {
+        state.handle(Event::WindowReady {
+            pid,
+            wid,
+            frame: Rect {
+                x,
+                y,
+                w: 100.0,
+                h: 100.0,
+            },
+            is_minimized: false,
+            is_fullscreen: false,
+            is_dialog: false,
+        });
+    }
+
+    // Time passes, so focus reports are the user's again.
+    fn settle(state: &mut State) {
+        state.last_focus = None;
+    }
+
+    fn shown(state: &State) -> Vec<usize> {
+        state.screens.iter().map(|s| s.workspace + 1).collect()
     }
 
     fn ready(state: &mut State, pid: i32, wid: u32) {
@@ -834,6 +1184,7 @@ mod tests {
 
         // Following Cmd-Tab focuses where it lands, not the sticky window.
         ready(&mut state, 2, 20);
+        settle(&mut state);
         state.handle(Event::AppActivated { pid: 2 });
         state.handle(Event::Focused { wid: 20 });
         assert_eq!(state.workspaces[1].focused, Some(20));
@@ -857,6 +1208,135 @@ mod tests {
         state.handle(Event::Command(Command::Workspace(1)));
         state.handle(Event::SwitchReady { target: 0 });
         assert_eq!(places(&state)[&30], Place::Park);
+    }
+
+    fn two_displays(secondary: Vec<u8>) -> State {
+        let mut state = state();
+        state.config.secondary = secondary;
+        state.handle(Event::Displays(vec![main(), side()]));
+        state
+    }
+
+    #[test]
+    fn workspaces_show_on_their_home_display() {
+        let mut state = two_displays(vec![3]);
+        assert_eq!(shown(&state), [1, 3]);
+
+        ready_at(&mut state, 1, 10, -500.0, 0.0);
+        ready(&mut state, 1, 11);
+        assert_eq!(state.windows[&10].workspace, 2);
+        assert_eq!(places(&state)[&10], Place::Tile(SIDE.inset(4.0)));
+        assert_eq!(places(&state)[&11], Place::Tile(AREA));
+
+        state.handle(Event::Command(Command::Workspace(2)));
+        state.handle(Event::SwitchReady { target: 1 });
+        assert_eq!(shown(&state), [2, 3]);
+        assert_eq!(places(&state)[&11], Place::Park);
+
+        state.handle(Event::Command(Command::Workspace(3)));
+        assert_eq!(shown(&state), [2, 3]);
+        assert_eq!(state.active, 2);
+
+        // A display nothing lives on borrows the last empty workspace.
+        assert_eq!(shown(&two_displays(Vec::new())), [1, 9]);
+    }
+
+    #[test]
+    fn unplugged_workspaces_visit_main_and_go_back() {
+        let mut state = two_displays(vec![3]);
+        ready_at(&mut state, 1, 10, -500.0, 0.0);
+        state.handle(Event::Command(Command::Workspace(3)));
+
+        state.handle(Event::Displays(vec![main()]));
+        assert_eq!(shown(&state), [3]);
+        assert_eq!(places(&state)[&10], Place::Tile(AREA));
+
+        state.handle(Event::Displays(vec![main(), side()]));
+        assert_eq!(shown(&state), [1, 3]);
+        assert_eq!(state.active, 2);
+        assert_eq!(places(&state)[&10], Place::Tile(SIDE.inset(4.0)));
+    }
+
+    #[test]
+    fn moving_a_workspace_gives_it_a_new_home() {
+        let mut state = two_displays(Vec::new());
+        ready(&mut state, 1, 11);
+
+        state.handle(Event::Command(Command::MoveWorkspaceToDisplay));
+        assert_eq!(shown(&state), [2, 1]);
+        assert_eq!(places(&state)[&11], Place::Tile(SIDE.inset(4.0)));
+
+        state.handle(Event::Command(Command::Workspace(9)));
+        assert_eq!(shown(&state), [2, 9]);
+        state.handle(Event::Command(Command::Workspace(1)));
+        assert_eq!(shown(&state), [2, 1]);
+    }
+
+    #[test]
+    fn focus_moves_and_drags_cross_the_display_edge() {
+        let mut state = two_displays(vec![3]);
+        ready_at(&mut state, 1, 10, -500.0, 0.0);
+        ready(&mut state, 1, 11);
+        ready(&mut state, 1, 12);
+        state.handle(Event::Focused { wid: 11 });
+
+        state.handle(Event::Command(Command::Focus(Dir::Left)));
+        assert_eq!((state.active, state.workspaces[2].focused), (2, Some(10)));
+        state.handle(Event::Command(Command::Focus(Dir::Right)));
+        assert_eq!((state.active, state.workspaces[0].focused), (0, Some(11)));
+
+        state.handle(Event::Command(Command::Move(Dir::Left)));
+        assert_eq!((state.active, state.windows[&11].workspace), (2, 2));
+
+        state.handle(Event::MouseUp { x: -300.0, y: 100.0 });
+        state.handle(Event::WindowDragged {
+            wid: 12,
+            frame: Rect {
+                x: -400.0,
+                y: 50.0,
+                w: 100.0,
+                h: 100.0,
+            },
+            is_resize: false,
+        });
+        assert_eq!(state.windows[&12].workspace, 2);
+    }
+
+    #[test]
+    fn parked_windows_hang_off_a_corner_clear_of_other_displays() {
+        let state = two_displays(Vec::new());
+        assert!(!state.corner(0).is_left && !state.corner(1).is_left);
+
+        // A taller display to the right, tops aligned, would show a window
+        // parked off the main display's bottom-right corner.
+        let mut state = state;
+        let right = Rect {
+            x: 1000.0,
+            y: 0.0,
+            w: 1000.0,
+            h: 1200.0,
+        };
+        state.handle(Event::Displays(vec![
+            main(),
+            Display {
+                id: 3,
+                visible: right,
+                bounds: right,
+            },
+        ]));
+        assert!(state.corner(0).is_left);
+
+        // A display below leaves only the top corners clear.
+        let below = Rect { y: 600.0, ..SCREEN };
+        state.handle(Event::Displays(vec![
+            main(),
+            Display {
+                id: 4,
+                visible: below,
+                bounds: below,
+            },
+        ]));
+        assert_eq!(state.corner(0).y, 0.0);
     }
 
     #[test]
@@ -915,7 +1395,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_follows_the_frontmost_app_only_when_it_has_nothing_here() {
+    fn focus_follows_the_frontmost_app() {
         let mut state = state();
         ready(&mut state, 1, 10);
         ready(&mut state, 2, 20);
@@ -928,13 +1408,21 @@ mod tests {
         state.handle(Event::Focused { wid: 20 });
         assert_eq!(state.active, 1);
 
+        // Cmd-` between an app's windows on two workspaces.
         state.handle(Event::Command(Command::Workspace(1)));
         state.handle(Event::AppActivated { pid: 1 });
         ready(&mut state, 1, 11);
         state.handle(Event::Focused { wid: 11 });
         state.handle(Event::Command(Command::Send(2)));
-        assert_eq!(state.windows[&11].workspace, 1);
+        state.handle(Event::Focused { wid: 10 });
+        assert_eq!(state.active, 0);
+        settle(&mut state);
+        state.handle(Event::Focused { wid: 11 });
+        assert_eq!(state.active, 1);
 
+        // Switching 2 then 1 quickly, the late report for 2's window does not
+        // pull focus back.
+        state.handle(Event::Command(Command::Workspace(1)));
         state.handle(Event::Focused { wid: 11 });
         assert_eq!(state.active, 0);
     }
@@ -970,8 +1458,8 @@ mod tests {
         state.handle(Event::Focused { wid: 11 });
         assert_eq!(state.active, 0);
 
-        // Nothing was left here, so nook took focus. Later, the grace is over.
-        state.focus_lost = None;
+        // Nothing was left here, so nook took focus.
+        settle(&mut state);
         state.handle(Event::AppActivated { pid: 1 });
         state.handle(Event::Focused { wid: 11 });
         assert_eq!(state.active, 1);
@@ -990,14 +1478,40 @@ mod tests {
         });
         state.handle(Event::Command(Command::Workspace(2)));
         assert_eq!(state.workspaces[1].focused, Some(21));
+
+        // The desktop keeps workspace 1 for swiping back to, even when the
+        // display is reported again.
+        state.handle(Event::Displays(vec![main()]));
         let during = places(&state);
-        assert_eq!(during[&20], Place::Tile(AREA));
+        assert_eq!((state.active, shown(&state)), (1, vec![1]));
+        assert_eq!(during[&10], Place::Tile(AREA));
+        assert_eq!(during[&20], Place::Park);
         assert!(!during.contains_key(&21));
+
+        settle(&mut state);
+        state.handle(Event::AppActivated { pid: 1 });
+        state.handle(Event::Focused { wid: 10 });
+        assert_eq!(state.active, 0);
+        state.handle(Event::AppActivated { pid: 2 });
+        state.handle(Event::Focused { wid: 21 });
+        assert_eq!((state.active, shown(&state)), (1, vec![1]));
 
         state.handle(Event::WindowFullscreen {
             wid: 21,
             is_fullscreen: false,
         });
+        assert_eq!(shown(&state), [2]);
         assert!(matches!(places(&state)[&21], Place::Tile(_)));
+
+        // Closing it from its Space focuses a window the desktop then shows.
+        state.handle(Event::WindowFullscreen {
+            wid: 21,
+            is_fullscreen: true,
+        });
+        state.handle(Event::Command(Command::Workspace(1)));
+        state.handle(Event::Command(Command::Workspace(2)));
+        assert_eq!(shown(&state), [1]);
+        state.handle(Event::WindowGone { wid: 21 });
+        assert_eq!((shown(&state), state.workspaces[1].focused), (vec![2], Some(20)));
     }
 }

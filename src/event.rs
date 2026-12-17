@@ -7,9 +7,11 @@ use std::sync::mpsc::Sender;
 use crate::bsp::Rect;
 use crate::config::Command;
 
-/// The managed display in AX coordinates.
+/// A display in AX coordinates.
 #[derive(Clone, Copy, Debug)]
 pub struct Display {
+    /// Stays the same for a monitor across unplugging.
+    pub id: u32,
     /// Without the menu bar and Dock.
     pub visible: Rect,
     pub bounds: Rect,
@@ -73,7 +75,8 @@ pub enum Event {
     /// macOS moved to another Space, which entering or leaving native full
     /// screen always does. It may also reveal windows nook could not see.
     SpaceChanged,
-    Display(Display),
+    /// Every display, the main one first.
+    Displays(Vec<Display>),
     /// The incoming windows of a switch to `target` are placed.
     SwitchReady {
         target: usize,
