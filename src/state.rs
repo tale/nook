@@ -45,6 +45,12 @@ impl Window {
     }
 }
 
+struct App {
+    bundle_id: String,
+    /// New windows start hidden while the app is hidden.
+    is_hidden: bool,
+}
+
 #[derive(Default)]
 struct Workspace {
     tree: Tree,
@@ -55,13 +61,16 @@ struct Workspace {
 pub struct State {
     config: Config,
     display: Option<Display>,
-    apps: HashMap<i32, String>,
+    apps: HashMap<i32, App>,
     windows: HashMap<u32, Window>,
     workspaces: Vec<Workspace>,
     active: usize,
     /// The app in front, the only one whose focus changes can switch
     /// workspace.
     frontmost: Option<i32>,
+    /// The app whose focused window just closed. Its next focus report is
+    /// macOS picking a replacement, which must not switch workspace.
+    closed: Option<i32>,
     /// Set until the incoming windows of a switch are placed. Nothing parks
     /// meanwhile.
     switching_to: Option<usize>,
@@ -77,6 +86,7 @@ impl State {
             workspaces: (0..WORKSPACE_COUNT).map(|_| Workspace::default()).collect(),
             active: 0,
             frontmost: None,
+            closed: None,
             switching_to: None,
         }
     }
@@ -97,13 +107,20 @@ impl State {
         let switching_to = self.switching_to;
 
         match event {
-            Event::AppLaunched { pid, bundle_id } => self.on_app_launched(pid, bundle_id),
+            Event::AppLaunched {
+                pid,
+                bundle_id,
+                is_hidden,
+            } => self.on_app_launched(pid, bundle_id, is_hidden),
             Event::AppTerminated { pid } => self.on_app_terminated(pid),
             Event::AppActivated { pid } => {
                 self.frontmost = Some(pid);
                 worker::send(pid, Job::QueryFocus);
             }
             Event::AppHidden { pid, is_hidden } => {
+                if let Some(app) = self.apps.get_mut(&pid) {
+                    app.is_hidden = is_hidden;
+                }
                 let affected = self.windows_where(|w| w.pid == pid);
                 for wid in affected {
                     self.update(wid, |w| w.is_hidden = is_hidden);
@@ -116,7 +133,20 @@ impl State {
                 is_minimized,
                 is_fullscreen,
             } => self.on_window_ready(pid, wid, frame, is_minimized, is_fullscreen),
-            Event::WindowGone { wid } => self.forget(wid),
+            Event::WindowGone { wid } => {
+                let closed = self.windows.get(&wid).map(|w| w.pid);
+                let was_focused = self.workspaces[self.active].focused == Some(wid);
+                self.forget(wid);
+
+                // macOS focuses the app's next window, which may be parked
+                // on another workspace.
+                if was_focused {
+                    self.closed = closed;
+                    if let Some(next) = self.focus_candidate(self.active) {
+                        self.focus(next);
+                    }
+                }
+            }
             Event::WindowMinimized { wid, is_minimized } => self.update(wid, |w| w.is_minimized = is_minimized),
             Event::WindowFullscreen { wid, is_fullscreen } => self.update(wid, |w| w.is_fullscreen = is_fullscreen),
             Event::Focused { wid } => self.on_focused(wid),
@@ -146,13 +176,13 @@ impl State {
         }
     }
 
-    fn on_app_launched(&mut self, pid: i32, bundle_id: String) {
+    fn on_app_launched(&mut self, pid: i32, bundle_id: String, is_hidden: bool) {
         if self.apps.contains_key(&pid) {
             return;
         }
 
         debug!(pid, bundle_id, "app");
-        self.apps.insert(pid, bundle_id);
+        self.apps.insert(pid, App { bundle_id, is_hidden });
         worker::spawn(pid);
     }
 
@@ -171,7 +201,7 @@ impl State {
         if self.windows.contains_key(&wid) {
             return;
         }
-        let (Some(display), Some(bundle_id)) = (self.display, self.apps.get(&pid)) else {
+        let (Some(display), Some(app)) = (self.display, self.apps.get(&pid)) else {
             return;
         };
 
@@ -182,7 +212,7 @@ impl State {
             return;
         }
 
-        let rule = self.config.rule_for(bundle_id);
+        let rule = self.config.rule_for(&app.bundle_id);
         let window = Window {
             pid,
             workspace: rule
@@ -190,7 +220,7 @@ impl State {
                 .map_or(self.active, |n| usize::from(n) - 1),
             is_floating: rule.is_some_and(|r| r.float),
             is_minimized,
-            is_hidden: false,
+            is_hidden: app.is_hidden,
             is_fullscreen,
         };
 
@@ -211,12 +241,13 @@ impl State {
 
         // Background apps report focus too, for example when nook moves their
         // windows, and following those would jump between workspaces.
-        if workspace == self.active || !window.is_visible() || self.frontmost != Some(pid) {
+        let is_replacement = self.closed.take_if(|&mut p| p == pid).is_some();
+        if workspace == self.active || !window.is_visible() || self.frontmost != Some(pid) || is_replacement {
             return;
         }
 
-        // Cmd-Tab or a Dock click reached an app with nothing on this
-        // workspace: follow it to its window.
+        // Cmd-Tab, Cmd-`, or a Dock click reached a window, and its app has
+        // nothing on this workspace: follow it there.
         let has_window_here = self
             .windows
             .values()
@@ -556,8 +587,13 @@ mod tests {
             visible: SCREEN,
             bounds: SCREEN,
         }));
-        state.apps.insert(1, "one".into());
-        state.apps.insert(2, "two".into());
+        for (pid, bundle_id) in [(1, "one"), (2, "two")] {
+            let app = App {
+                bundle_id: bundle_id.into(),
+                is_hidden: false,
+            };
+            state.apps.insert(pid, app);
+        }
         state
     }
 
@@ -688,6 +724,34 @@ mod tests {
 
         state.handle(Event::Focused { wid: 11 });
         assert_eq!(state.active, 0);
+    }
+
+    #[test]
+    fn closing_the_focused_window_focuses_another_here() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 1, 11);
+        state.handle(Event::Focused { wid: 11 });
+
+        state.handle(Event::WindowGone { wid: 11 });
+        assert_eq!(state.workspaces[0].focused, Some(10));
+    }
+
+    #[test]
+    fn a_replacement_after_close_does_not_follow_but_cmd_backtick_does() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 1, 11);
+        state.handle(Event::AppActivated { pid: 1 });
+        state.handle(Event::Focused { wid: 11 });
+        state.handle(Event::Command(Command::Send(2)));
+
+        state.handle(Event::WindowGone { wid: 10 });
+        state.handle(Event::Focused { wid: 11 });
+        assert_eq!(state.active, 0);
+
+        state.handle(Event::Focused { wid: 11 });
+        assert_eq!(state.active, 1);
     }
 
     #[test]

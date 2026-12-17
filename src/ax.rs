@@ -21,6 +21,7 @@ pub type ObserverCallback =
 const MESSAGING_TIMEOUT_SECS: f32 = 1.0;
 
 const AX_SUCCESS: i32 = 0;
+const AX_ERROR_INVALID_UI_ELEMENT: i32 = -25202;
 pub const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
 const AX_ERROR_NOTIFICATION_ALREADY_REGISTERED: i32 = -25209;
 
@@ -168,6 +169,15 @@ impl Element {
             return None;
         }
         Owned::create(value)
+    }
+
+    /// True only once the app says the element is gone. A slow app's
+    /// elements count as alive.
+    pub fn is_destroyed(&self) -> bool {
+        let mut value: CFTypeRef = std::ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(self.raw(), ptr(&*attr("AXRole")), &raw mut value) };
+        drop(Owned::create(value));
+        err == AX_ERROR_INVALID_UI_ELEMENT
     }
 
     pub fn string(&self, name: &'static str) -> Option<String> {

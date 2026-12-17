@@ -21,6 +21,7 @@ pub enum Event {
     AppLaunched {
         pid: i32,
         bundle_id: String,
+        is_hidden: bool,
     },
     AppTerminated {
         pid: i32,

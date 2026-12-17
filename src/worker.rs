@@ -98,6 +98,7 @@ pub fn spawn(pid: i32) {
         windows: HashMap::new(),
         placed: HashMap::new(),
         fullscreen: HashSet::new(),
+        focused: None,
         pending: Vec::new(),
         setup_attempts: 0,
         next_setup: Some(Instant::now()),
@@ -171,6 +172,7 @@ struct Worker {
     windows: HashMap<u32, Element>,
     placed: HashMap<u32, Placed>,
     fullscreen: HashSet<u32>,
+    focused: Option<u32>,
     pending: Vec<Pending>,
     setup_attempts: u32,
     next_setup: Option<Instant>,
@@ -214,13 +216,7 @@ impl Worker {
             match job {
                 Job::Track(element) => self.track(element, 0),
                 Job::QueryFocus => self.query_focus(),
-                Job::Destroyed { wid } => {
-                    if self.windows.remove(&wid).is_some() {
-                        self.placed.remove(&wid);
-                        self.fullscreen.remove(&wid);
-                        emit(Event::WindowGone { wid });
-                    }
-                }
+                Job::Destroyed { wid } => self.forget(wid),
                 Job::Minimized { wid, is_minimized } => {
                     if self.windows.contains_key(&wid) {
                         emit(Event::WindowMinimized { wid, is_minimized });
@@ -355,7 +351,25 @@ impl Worker {
             self.track(element, 0);
         }
 
+        // Closing a window also moves focus, and the two notifications come
+        // in either order. Reporting the close first lets state tell macOS
+        // picking a replacement from the user switching windows.
+        if let Some(old) = self.focused.replace(wid)
+            && old != wid
+            && self.windows.get(&old).is_some_and(Element::is_destroyed)
+        {
+            self.forget(old);
+        }
+
         emit(Event::Focused { wid });
+    }
+
+    fn forget(&mut self, wid: u32) {
+        if self.windows.remove(&wid).is_some() {
+            self.placed.remove(&wid);
+            self.fullscreen.remove(&wid);
+            emit(Event::WindowGone { wid });
+        }
     }
 
     // The AX window list holds only windows on the current Space, so a full

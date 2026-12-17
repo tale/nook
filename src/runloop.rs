@@ -313,6 +313,7 @@ fn launched(app: &NSRunningApplication) -> Option<Event> {
     Some(Event::AppLaunched {
         pid,
         bundle_id: app.bundleIdentifier().map(|b| b.to_string()).unwrap_or_default(),
+        is_hidden: app.isHidden(),
     })
 }
 
