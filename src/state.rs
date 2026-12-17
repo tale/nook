@@ -24,12 +24,15 @@ const SWITCH_PARK_DEADLINE: Duration = Duration::from_millis(200);
 // How long to wait for workers to put parked windows back before exiting.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
+#[allow(clippy::struct_excessive_bools, reason = "independent flags, any mix is valid")]
 struct Window {
     pid: i32,
     workspace: usize,
     is_floating: bool,
     is_minimized: bool,
     is_hidden: bool,
+    /// In its own Space, where nook neither places nor parks it.
+    is_fullscreen: bool,
 }
 
 impl Window {
@@ -38,7 +41,7 @@ impl Window {
     }
 
     fn is_tiled(&self) -> bool {
-        self.is_visible() && !self.is_floating
+        self.is_visible() && !self.is_floating && !self.is_fullscreen
     }
 }
 
@@ -56,6 +59,9 @@ pub struct State {
     windows: HashMap<u32, Window>,
     workspaces: Vec<Workspace>,
     active: usize,
+    /// The app in front, the only one whose focus changes can switch
+    /// workspace.
+    frontmost: Option<i32>,
     /// Set until the incoming windows of a switch are placed. Nothing parks
     /// meanwhile.
     switching_to: Option<usize>,
@@ -70,6 +76,7 @@ impl State {
             windows: HashMap::new(),
             workspaces: (0..WORKSPACE_COUNT).map(|_| Workspace::default()).collect(),
             active: 0,
+            frontmost: None,
             switching_to: None,
         }
     }
@@ -93,6 +100,7 @@ impl State {
             Event::AppLaunched { pid, bundle_id } => self.on_app_launched(pid, bundle_id),
             Event::AppTerminated { pid } => self.on_app_terminated(pid),
             Event::AppActivated { pid } => {
+                self.frontmost = Some(pid);
                 worker::send(pid, Job::QueryFocus);
             }
             Event::AppHidden { pid, is_hidden } => {
@@ -106,10 +114,17 @@ impl State {
                 wid,
                 frame,
                 is_minimized,
-            } => self.on_window_ready(pid, wid, frame, is_minimized),
+                is_fullscreen,
+            } => self.on_window_ready(pid, wid, frame, is_minimized, is_fullscreen),
             Event::WindowGone { wid } => self.forget(wid),
             Event::WindowMinimized { wid, is_minimized } => self.update(wid, |w| w.is_minimized = is_minimized),
+            Event::WindowFullscreen { wid, is_fullscreen } => self.update(wid, |w| w.is_fullscreen = is_fullscreen),
             Event::Focused { wid } => self.on_focused(wid),
+            Event::SpaceChanged => {
+                for &pid in self.apps.keys() {
+                    worker::send(pid, Job::Rescan);
+                }
+            }
             Event::Display(display) => self.display = Some(display),
             Event::SwitchReady { target } => {
                 if self.switching_to == Some(target) {
@@ -152,7 +167,7 @@ impl State {
         }
     }
 
-    fn on_window_ready(&mut self, pid: i32, wid: u32, frame: Rect, is_minimized: bool) {
+    fn on_window_ready(&mut self, pid: i32, wid: u32, frame: Rect, is_minimized: bool, is_fullscreen: bool) {
         if self.windows.contains_key(&wid) {
             return;
         }
@@ -176,6 +191,7 @@ impl State {
             is_floating: rule.is_some_and(|r| r.float),
             is_minimized,
             is_hidden: false,
+            is_fullscreen,
         };
 
         let is_tiled = window.is_tiled();
@@ -193,7 +209,9 @@ impl State {
         let (pid, workspace) = (window.pid, window.workspace);
         self.workspaces[workspace].focused = Some(wid);
 
-        if workspace == self.active || !window.is_visible() {
+        // Background apps report focus too, for example when nook moves their
+        // windows, and following those would jump between workspaces.
+        if workspace == self.active || !window.is_visible() || self.frontmost != Some(pid) {
             return;
         }
 
@@ -281,6 +299,7 @@ impl State {
             self.focus(wid);
         }
 
+        runloop::show_workspace(target + 1);
         info!("workspace {}", target + 1);
     }
 
@@ -392,14 +411,21 @@ impl State {
         worker::send(window.pid, Job::Focus { wid });
     }
 
+    /// A full-screen window comes first: focusing it is what takes macOS to
+    /// its Space, and focusing anything else is what brings macOS back.
     fn focus_candidate(&self, workspace: usize) -> Option<u32> {
         let ws = &self.workspaces[workspace];
+        let is_here = |wid: &u32| {
+            self.windows
+                .get(wid)
+                .is_some_and(|w| w.workspace == workspace && w.is_visible())
+        };
+        let is_fullscreen = |wid: &u32| is_here(wid) && self.windows[wid].is_fullscreen;
+
         ws.focused
-            .filter(|wid| {
-                self.windows
-                    .get(wid)
-                    .is_some_and(|w| w.workspace == workspace && w.is_visible())
-            })
+            .filter(is_fullscreen)
+            .or_else(|| self.windows.keys().copied().find(is_fullscreen))
+            .or_else(|| ws.focused.filter(is_here))
             .or_else(|| ws.tree.windows().first().copied())
     }
 
@@ -431,7 +457,7 @@ impl State {
 
         let mut jobs = Vec::new();
         for (&wid, window) in &self.windows {
-            if !window.is_visible() {
+            if !window.is_visible() || window.is_fullscreen {
                 continue;
             }
 
@@ -546,6 +572,7 @@ mod tests {
                 h: 100.0,
             },
             is_minimized: false,
+            is_fullscreen: false,
         });
     }
 
@@ -639,15 +666,21 @@ mod tests {
     }
 
     #[test]
-    fn focus_follows_an_app_only_when_it_has_nothing_here() {
+    fn focus_follows_the_frontmost_app_only_when_it_has_nothing_here() {
         let mut state = state();
         ready(&mut state, 1, 10);
         ready(&mut state, 2, 20);
 
+        state.handle(Event::AppActivated { pid: 1 });
+        state.handle(Event::Focused { wid: 20 });
+        assert_eq!(state.active, 0);
+
+        state.handle(Event::AppActivated { pid: 2 });
         state.handle(Event::Focused { wid: 20 });
         assert_eq!(state.active, 1);
 
         state.handle(Event::Command(Command::Workspace(1)));
+        state.handle(Event::AppActivated { pid: 1 });
         ready(&mut state, 1, 11);
         state.handle(Event::Focused { wid: 11 });
         state.handle(Event::Command(Command::Send(2)));
@@ -655,5 +688,29 @@ mod tests {
 
         state.handle(Event::Focused { wid: 11 });
         assert_eq!(state.active, 0);
+    }
+
+    #[test]
+    fn fullscreen_leaves_the_layout_and_wins_the_switch() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 2, 20);
+        ready(&mut state, 2, 21);
+
+        state.handle(Event::WindowFullscreen {
+            wid: 21,
+            is_fullscreen: true,
+        });
+        state.handle(Event::Command(Command::Workspace(2)));
+        assert_eq!(state.workspaces[1].focused, Some(21));
+        let during = places(&state);
+        assert_eq!(during[&20], Place::Tile(AREA));
+        assert!(!during.contains_key(&21));
+
+        state.handle(Event::WindowFullscreen {
+            wid: 21,
+            is_fullscreen: false,
+        });
+        assert!(matches!(places(&state)[&21], Place::Tile(_)));
     }
 }

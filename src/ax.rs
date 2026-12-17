@@ -34,6 +34,7 @@ pub const APPLICATION_SHOWN: &str = "AXApplicationShown";
 pub const ELEMENT_DESTROYED: &str = "AXUIElementDestroyed";
 pub const WINDOW_MINIATURIZED: &str = "AXWindowMiniaturized";
 pub const WINDOW_DEMINIATURIZED: &str = "AXWindowDeminiaturized";
+pub const WINDOW_RESIZED: &str = "AXWindowResized";
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -75,10 +76,10 @@ unsafe extern "C" {
 }
 
 /// Asks macOS whether this process may use Accessibility, showing the system
-/// prompt when it may not.
-pub fn is_trusted() -> bool {
+/// prompt when `prompt` is set and it may not.
+pub fn is_trusted(prompt: bool) -> bool {
     let key = NSString::from_str("AXTrustedCheckOptionPrompt");
-    let value = NSNumber::new_bool(true);
+    let value = NSNumber::new_bool(prompt);
     let options = NSDictionary::from_slices(&[&*key], &[&*value]);
     unsafe { AXIsProcessTrustedWithOptions(ptr(&*options)) }
 }

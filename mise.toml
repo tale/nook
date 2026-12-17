@@ -3,5 +3,19 @@ rust = "1.98.1"
 
 [tasks.dev]
 description = "Run a release build with debug logs"
-run = "cargo run --release"
+run = [
+  "launchctl bootout gui/$(id -u)/nook 2>/dev/null || true",
+  "cargo run --release",
+]
 env = { RUST_LOG = "nook=debug" }
+
+[tasks.install]
+description = "Sign the release build, install it to ~/.local/bin, and start it at login"
+run = [
+  "cargo build --release",
+  "codesign --force --identifier nook --sign 'nook local signing' target/release/nook",
+  "mkdir -p ~/.local/bin",
+  "cp target/release/nook ~/.local/bin/nook.new",
+  "mv ~/.local/bin/nook.new ~/.local/bin/nook",
+  "~/.local/bin/nook install",
+]

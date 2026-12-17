@@ -1,6 +1,8 @@
 //! Main thread: the hotkey event tap, app lifecycle notifications, display
-//! changes, and AX observer delivery. Everything here only forwards events.
+//! changes, AX observer delivery, and the menu bar workspace number.
+//! Everything here only forwards events.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
@@ -11,7 +13,8 @@ use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplicationActivationPolicy, NSRunningApplication, NSScreen, NSWorkspace, NSWorkspaceApplicationKey,
+    NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSScreen, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
     NSWorkspaceDidTerminateApplicationNotification,
 };
@@ -20,7 +23,7 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback, CGEvent, CGEventField,
     CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName, NSString};
 use tracing::error;
 
 use crate::bsp::Rect;
@@ -32,11 +35,22 @@ static BINDS: LazyLock<RwLock<HashMap<Hotkey, Command>>> = LazyLock::new(Default
 // The tap, kept to re-enable it after macOS disables it for a slow callback.
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
 
+thread_local! {
+    // AppKit objects stay on the main thread.
+    static STATUS_ITEM: OnceCell<Retained<NSStatusItem>> = const { OnceCell::new() };
+}
+
 pub fn set_binds(binds: HashMap<Hotkey, Command>) {
     *BINDS.write().unwrap() = binds;
 }
 
 pub fn run(mtm: MainThreadMarker) -> ! {
+    // An accessory app has no Dock icon and never takes focus, but can own a
+    // menu bar item.
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    add_status_item(mtm);
+
     report_display(mtm);
     install_tap();
     observe_apps();
@@ -44,8 +58,38 @@ pub fn run(mtm: MainThreadMarker) -> ! {
 
     unsafe { CGDisplayRegisterReconfigurationCallback(Some(on_display_change), ptr::null_mut()) };
 
-    CFRunLoop::run();
+    app.run();
     std::process::exit(0)
+}
+
+/// Shows workspace `n` in the menu bar. Safe from any thread: AppKit wants the
+/// main thread, so the update runs there.
+pub fn show_workspace(n: usize) {
+    let Some(main) = CFRunLoop::main() else {
+        return;
+    };
+
+    let block = RcBlock::new(move || {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        STATUS_ITEM.with(|cell| {
+            if let Some(button) = cell.get().and_then(|item| item.button(mtm)) {
+                button.setTitle(&NSString::from_str(&n.to_string()));
+            }
+        });
+    });
+
+    unsafe { main.perform_block(kCFRunLoopCommonModes.map(|mode| &**mode), Some(&block)) };
+    main.wake_up();
+}
+
+fn add_status_item(mtm: MainThreadMarker) {
+    let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    if let Some(button) = item.button(mtm) {
+        button.setTitle(&NSString::from_str("1"));
+    }
+    STATUS_ITEM.with(|cell| cell.set(item).ok());
 }
 
 fn install_tap() {
@@ -141,6 +185,18 @@ fn mods(flags: CGEventFlags) -> u8 {
 fn observe_apps() {
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
 
+    // Carries no app, so it skips `observe`.
+    let space_changed = RcBlock::new(|_: NonNull<NSNotification>| emit(Event::SpaceChanged));
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceActiveSpaceDidChangeNotification),
+            None,
+            None,
+            &space_changed,
+        )
+    };
+    std::mem::forget(token);
+
     observe(&center, unsafe { NSWorkspaceDidLaunchApplicationNotification }, |app| {
         if let Some(event) = launched(app) {
             emit(event);
@@ -186,10 +242,17 @@ fn running_app(note: &NSNotification) -> Option<Retained<NSRunningApplication>> 
 }
 
 fn announce_running_apps() {
-    for app in NSWorkspace::sharedWorkspace().runningApplications() {
+    let workspace = NSWorkspace::sharedWorkspace();
+    for app in workspace.runningApplications() {
         if let Some(event) = launched(&app) {
             emit(event);
         }
+    }
+
+    if let Some(app) = workspace.frontmostApplication() {
+        emit(Event::AppActivated {
+            pid: app.processIdentifier(),
+        });
     }
 }
 

@@ -5,7 +5,7 @@
 //! only place that remembers where it put each window, so state can send the
 //! full desired placement on every change and unchanged windows cost nothing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{LazyLock, Mutex};
@@ -36,10 +36,13 @@ const APP_NOTIFICATIONS: [&str; 4] = [
     ax::APPLICATION_SHOWN,
 ];
 
-const WINDOW_NOTIFICATIONS: [&str; 3] = [
+// Entering and leaving native full screen has no notification of its own,
+// but both resize the window.
+const WINDOW_NOTIFICATIONS: [&str; 4] = [
     ax::ELEMENT_DESTROYED,
     ax::WINDOW_MINIATURIZED,
     ax::WINDOW_DEMINIATURIZED,
+    ax::WINDOW_RESIZED,
 ];
 
 pub enum Job {
@@ -52,6 +55,12 @@ pub enum Job {
         wid: u32,
         is_minimized: bool,
     },
+    Resized {
+        wid: u32,
+    },
+    /// Tracks windows that were on another Space, and re-reads full-screen
+    /// state for known ones.
+    Rescan,
     SetFrame {
         wid: u32,
         rect: Rect,
@@ -88,6 +97,7 @@ pub fn spawn(pid: i32) {
         observer: None,
         windows: HashMap::new(),
         placed: HashMap::new(),
+        fullscreen: HashSet::new(),
         pending: Vec::new(),
         setup_attempts: 0,
         next_setup: Some(Instant::now()),
@@ -144,7 +154,12 @@ struct Pending {
 }
 
 enum Inspect {
-    Ready { wid: u32, frame: Rect, is_minimized: bool },
+    Ready {
+        wid: u32,
+        frame: Rect,
+        is_minimized: bool,
+        is_fullscreen: bool,
+    },
     NotReady,
     Ignore,
 }
@@ -155,6 +170,7 @@ struct Worker {
     observer: Option<Observer>,
     windows: HashMap<u32, Element>,
     placed: HashMap<u32, Placed>,
+    fullscreen: HashSet<u32>,
     pending: Vec<Pending>,
     setup_attempts: u32,
     next_setup: Option<Instant>,
@@ -191,6 +207,7 @@ impl Worker {
         // A slow app can fall several placements behind, and only the last
         // one per window matters.
         let mut ops: Vec<(u32, Op)> = Vec::new();
+        let mut to_check = HashSet::new();
         let mut flushes = Vec::new();
 
         for job in jobs {
@@ -200,6 +217,7 @@ impl Worker {
                 Job::Destroyed { wid } => {
                     if self.windows.remove(&wid).is_some() {
                         self.placed.remove(&wid);
+                        self.fullscreen.remove(&wid);
                         emit(Event::WindowGone { wid });
                     }
                 }
@@ -208,6 +226,11 @@ impl Worker {
                         emit(Event::WindowMinimized { wid, is_minimized });
                     }
                 }
+                // A drag sends dozens, and one check per window is enough.
+                Job::Resized { wid } => {
+                    to_check.insert(wid);
+                }
+                Job::Rescan => self.rescan(&mut to_check),
                 Job::SetFrame { wid, rect } => queue(&mut ops, wid, Op::Frame(rect)),
                 Job::Park { wid, x, y } => queue(&mut ops, wid, Op::Park { x, y }),
                 Job::Show { wid } => queue(&mut ops, wid, Op::Show),
@@ -217,6 +240,9 @@ impl Worker {
         }
 
         self.apply(ops);
+        for wid in to_check {
+            self.check_fullscreen(wid);
+        }
         for tx in flushes {
             let _ = tx.send(());
         }
@@ -280,6 +306,7 @@ impl Worker {
                 wid,
                 frame,
                 is_minimized,
+                is_fullscreen,
             } => {
                 if self.windows.contains_key(&wid) {
                     return;
@@ -290,11 +317,15 @@ impl Worker {
                 }
 
                 self.windows.insert(wid, element);
+                if is_fullscreen {
+                    self.fullscreen.insert(wid);
+                }
                 emit(Event::WindowReady {
                     pid: self.pid,
                     wid,
                     frame,
                     is_minimized,
+                    is_fullscreen,
                 });
             }
             Inspect::NotReady if attempts < READY_ATTEMPTS => self.pending.push(Pending {
@@ -325,6 +356,42 @@ impl Worker {
         }
 
         emit(Event::Focused { wid });
+    }
+
+    // The AX window list holds only windows on the current Space, so a full
+    // screen window shows up only once its Space is visited.
+    fn rescan(&mut self, to_check: &mut HashSet<u32>) {
+        for element in self.app.elements("AXWindows") {
+            match element.window_id() {
+                Some(wid) if self.windows.contains_key(&wid) => {
+                    to_check.insert(wid);
+                }
+                _ => self.track(element, 0),
+            }
+        }
+    }
+
+    fn check_fullscreen(&mut self, wid: u32) {
+        let Some(element) = self.windows.get(&wid) else {
+            return;
+        };
+
+        let is_fullscreen = element.bool("AXFullScreen") == Some(true);
+        let was_fullscreen = self.fullscreen.contains(&wid);
+        if is_fullscreen == was_fullscreen {
+            return;
+        }
+
+        if is_fullscreen {
+            self.fullscreen.insert(wid);
+        } else {
+            self.fullscreen.remove(&wid);
+        }
+
+        // macOS moved the window itself, so the next placement must be
+        // written even if it matches the last one.
+        self.placed.remove(&wid);
+        emit(Event::WindowFullscreen { wid, is_fullscreen });
     }
 
     fn focus(&self, wid: u32) {
@@ -419,11 +486,6 @@ fn inspect(element: &Element) -> Inspect {
         Some(_) => return Inspect::Ignore,
     }
 
-    // Native fullscreen windows live in their own Space.
-    if element.bool("AXFullScreen") == Some(true) {
-        return Inspect::Ignore;
-    }
-
     let Some(frame) = element.frame() else {
         return Inspect::NotReady;
     };
@@ -432,6 +494,7 @@ fn inspect(element: &Element) -> Inspect {
         wid,
         frame,
         is_minimized: element.bool("AXMinimized") == Some(true),
+        is_fullscreen: element.bool("AXFullScreen") == Some(true),
     }
 }
 
@@ -461,6 +524,7 @@ unsafe extern "C" fn on_notification(_observer: CFTypeRef, element: CFTypeRef, n
             wid,
             is_minimized: false,
         },
+        ax::WINDOW_RESIZED => Job::Resized { wid },
         _ => return,
     };
     send(pid, job);

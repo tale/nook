@@ -37,6 +37,7 @@ pub enum Event {
         wid: u32,
         frame: Rect,
         is_minimized: bool,
+        is_fullscreen: bool,
     },
     WindowGone {
         wid: u32,
@@ -45,9 +46,18 @@ pub enum Event {
         wid: u32,
         is_minimized: bool,
     },
+    /// A window entered or left native full screen, which gives it a Space
+    /// of its own.
+    WindowFullscreen {
+        wid: u32,
+        is_fullscreen: bool,
+    },
     Focused {
         wid: u32,
     },
+    /// macOS moved to another Space, which entering or leaving native full
+    /// screen always does. It may also reveal windows nook could not see.
+    SpaceChanged,
     Display(Display),
     /// The incoming windows of a switch to `target` are placed.
     SwitchReady {
