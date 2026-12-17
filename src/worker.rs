@@ -80,6 +80,9 @@ pub enum Job {
     /// Tracks windows that were on another Space, and re-reads full-screen
     /// state for known ones.
     Rescan,
+    /// Parks parked windows again. macOS pulls them on screen when displays
+    /// change.
+    Repark,
     SetFrame {
         wid: u32,
         rect: Rect,
@@ -285,6 +288,7 @@ impl Worker {
                     is_mouse_up = true;
                 }
                 Job::Rescan => self.rescan(&mut to_check),
+                Job::Repark => self.repark(),
                 Job::SetFrame { wid, rect } => queue(&mut ops, wid, Op::Frame(rect)),
                 Job::Park { wid, corner } => queue(&mut ops, wid, Op::Park(corner)),
                 Job::Show { wid } => queue(&mut ops, wid, Op::Show),
@@ -504,11 +508,27 @@ impl Worker {
         emit(Event::WindowFullscreen { wid, is_fullscreen });
     }
 
+    fn repark(&self) {
+        for (wid, placed) in &self.placed {
+            if let Placed::Parked { restore, corner } = *placed
+                && let Some(element) = self.windows.get(wid)
+            {
+                let parked = corner.place(restore);
+                element.set_position(parked.x, parked.y);
+            }
+        }
+    }
+
     fn relocate(&mut self, wid: u32, from: Rect, to: Rect) {
-        let map = |frame: Rect| Rect {
-            x: (to.x + (frame.x - from.x) / from.w * to.w).round(),
-            y: (to.y + (frame.y - from.y) / from.h * to.h).round(),
-            ..frame
+        // The same spot relative to the display, kept inside it.
+        let map = |frame: Rect| {
+            let x = to.x + (frame.x - from.x) / from.w * to.w;
+            let y = to.y + (frame.y - from.y) / from.h * to.h;
+            Rect {
+                x: x.min(to.max_x() - frame.w).max(to.x).round(),
+                y: y.min(to.max_y() - frame.h).max(to.y).round(),
+                ..frame
+            }
         };
 
         // A parked window moves where `Show` puts it back.
@@ -586,9 +606,18 @@ impl Worker {
 
         // Live, not cached: the user or macOS may have moved the window since.
         element.set_frame(target, element.frame());
+        let mut landed = element.frame();
+
+        // Right after a move between displays, the app may still fit the size
+        // to the display the window left.
+        if landed.is_some_and(|l| (l.w, l.h) != (target.w, target.h)) {
+            element.set_size(target.w, target.h);
+            landed = element.frame();
+        }
+
         self.placed.insert(wid, next);
         if matches!(next, Placed::Frame(_)) {
-            self.landed.insert(wid, element.frame().unwrap_or(target));
+            self.landed.insert(wid, landed.unwrap_or(target));
         }
     }
 }

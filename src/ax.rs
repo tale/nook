@@ -245,21 +245,26 @@ impl Element {
     }
 
     /// Writes only what differs from `current`, since each write is a round
-    /// trip and a resize makes the app redraw. Position goes first so a window
-    /// leaving a screen corner is not clamped to the old spot's free space when
-    /// it grows.
+    /// trip and a resize makes the app redraw. macOS fits a size to the
+    /// display the window is on, so a window that moves and resizes gets its
+    /// size first, to fit where it lands, and again once it is there.
     pub fn set_frame(&self, target: Rect, current: Option<Rect>) {
-        if current.is_none_or(|c| (c.x, c.y) != (target.x, target.y)) {
+        let is_moving = current.is_none_or(|c| (c.x, c.y) != (target.x, target.y));
+        let is_resizing = current.is_none_or(|c| (c.w, c.h) != (target.w, target.h));
+
+        if is_resizing {
+            self.set_size(target.w, target.h);
+        }
+        if is_moving {
             self.set_position(target.x, target.y);
         }
-        if current.is_some_and(|c| (c.w, c.h) == (target.w, target.h)) {
-            return;
+        if is_resizing && is_moving {
+            self.set_size(target.w, target.h);
         }
+    }
 
-        let size = CGSize {
-            width: target.w,
-            height: target.h,
-        };
+    pub fn set_size(&self, w: f64, h: f64) {
+        let size = CGSize { width: w, height: h };
         if let Some(value) = Owned::create(unsafe { AXValueCreate(AX_VALUE_CGSIZE, (&raw const size).cast()) }) {
             unsafe { AXUIElementSetAttributeValue(self.raw(), ptr(&*attr("AXSize")), value.0) };
         }

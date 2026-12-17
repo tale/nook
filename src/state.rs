@@ -32,9 +32,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 // nook that crashed.
 const STRANDED_MARGIN: f64 = 100.0;
 
-// After nook moves focus, reports about other windows for this long are stale,
-// or macOS picking a replacement for a window that went away, and must not
-// switch workspace.
+// After nook moves focus or the displays change, reports about other windows
+// for this long are stale, or macOS picking a replacement on its own, and
+// must not switch workspace.
 const FOCUS_SETTLE: Duration = Duration::from_secs(1);
 
 #[allow(clippy::struct_excessive_bools, reason = "independent flags, any mix is valid")]
@@ -97,7 +97,8 @@ pub struct State {
     /// The app in front, the only one whose focus changes can switch
     /// workspace. Set when nook focuses, ahead of macOS saying so.
     frontmost: Option<i32>,
-    /// The window nook last focused, none for its anchor, and when.
+    /// The window nook last focused, none for its anchor or a display
+    /// change, and when.
     last_focus: Option<(Option<u32>, Instant)>,
     /// Where the mouse was last released, the drop point of a drag.
     mouse_up: (f64, f64),
@@ -214,7 +215,17 @@ impl State {
                 // A click can close a window without focusing it first.
                 self.reconcile();
             }
-            Event::Displays(displays) => self.on_displays(displays),
+            Event::Displays(displays) => {
+                // macOS shuffles focus while it rearranges displays, but the
+                // first report is nook starting, which should follow focus.
+                if !self.screens.is_empty() {
+                    self.last_focus = Some((None, Instant::now()));
+                }
+                self.on_displays(displays);
+                for &pid in self.apps.keys() {
+                    worker::send(pid, Job::Repark);
+                }
+            }
             Event::SwitchReady { target } => {
                 if self.switching_to == Some(target) {
                     self.switching_to = None;
@@ -1214,6 +1225,7 @@ mod tests {
         let mut state = state();
         state.config.secondary = secondary;
         state.handle(Event::Displays(vec![main(), side()]));
+        settle(&mut state);
         state
     }
 

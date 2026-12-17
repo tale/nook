@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
@@ -22,13 +23,16 @@ use objc2_app_kit::{
     NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
 };
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGRect, kCFRunLoopCommonModes};
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CFString, CGRect, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback, CGEvent, CGEventField,
     CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds,
+    kCGWindowLayer,
 };
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSPoint, NSRect, NSSize, NSString,
+    NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSPoint, NSRect, NSSize,
+    NSString,
 };
 use tracing::{error, info, warn};
 
@@ -41,6 +45,8 @@ static BINDS: LazyLock<RwLock<HashMap<Hotkey, Command>>> = LazyLock::new(Default
 
 // The tap, kept to re-enable it after macOS disables it for a slow callback.
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+
+const MENU_BAR_DELAY: Duration = Duration::from_secs(1);
 
 // macOS sends no notification when Secure Input turns on or off.
 const SECURE_INPUT_POLL: Duration = Duration::from_secs(1);
@@ -440,6 +446,12 @@ unsafe extern "C-unwind" fn on_display_change(
     if let Some(mtm) = MainThreadMarker::new() {
         report_displays(mtm);
     }
+
+    // A new display's menu bar shows up after the display does.
+    std::thread::spawn(|| {
+        std::thread::sleep(MENU_BAR_DELAY);
+        on_main(report_displays);
+    });
 }
 
 /// Reports every display in AX coordinates (origin top-left of the main
@@ -458,18 +470,61 @@ fn report_displays(mtm: MainThreadMarker) {
         h: r.size.height,
     };
 
+    let bars = menu_bars();
     let key = NSString::from_str("NSScreenNumber");
     let displays = screens
         .iter()
         .filter_map(|screen| {
             let number = screen.deviceDescription().objectForKey(&key)?;
             let id = number.downcast::<NSNumber>().ok()?.unsignedIntValue();
-            Some(Display {
-                id,
-                visible: flip(screen.visibleFrame()),
-                bounds: flip(screen.frame()),
-            })
+            let bounds = flip(screen.frame());
+            let mut visible = flip(screen.visibleFrame());
+
+            // macOS shows a menu bar on every display, but only the main
+            // display's visible frame leaves room for it.
+            if let Some(bar) = bars.iter().find(|b| (b.x, b.y) == (bounds.x, bounds.y)) {
+                let top = bar.max_y().max(visible.y);
+                visible = Rect {
+                    y: top,
+                    h: visible.max_y() - top,
+                    ..visible
+                };
+            }
+
+            Some(Display { id, visible, bounds })
         })
         .collect();
     emit(Event::Displays(displays));
+}
+
+/// Every menu bar on screen, in AX coordinates.
+fn menu_bars() -> Vec<Rect> {
+    let Some(list) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0) else {
+        return Vec::new();
+    };
+    // CF collections are toll-free bridged to Foundation ones.
+    let list: &NSArray<NSDictionary<NSString, AnyObject>> = unsafe { &*ptr::from_ref(&*list).cast() };
+    let key = |cf: &CFString| -> &NSString { unsafe { &*ptr::from_ref(cf).cast() } };
+    let level = CGWindowLevelForKey(CGWindowLevelKey::MainMenuWindowLevelKey);
+
+    let number = |dict: &NSDictionary<NSString, AnyObject>, name: &NSString| {
+        dict.objectForKey(name)
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .map(|n| n.doubleValue())
+    };
+    list.iter()
+        .filter(|info| number(info, key(unsafe { kCGWindowLayer })) == Some(f64::from(level)))
+        .filter_map(|info| {
+            let bounds = info.objectForKey(key(unsafe { kCGWindowBounds }))?;
+            let bounds = bounds.downcast::<NSDictionary>().ok()?;
+            let bounds: &NSDictionary<NSString, AnyObject> = unsafe { &*ptr::from_ref(&*bounds).cast() };
+            let field = |name: &str| number(bounds, &NSString::from_str(name));
+            Some(Rect {
+                x: field("X")?,
+                y: field("Y")?,
+                w: field("Width")?,
+                h: field("Height")?,
+            })
+        })
+        .collect()
 }
