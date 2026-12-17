@@ -66,6 +66,14 @@ const MAX_RATIO: f64 = 0.9;
 // Rounded layout rects can leave adjacent edges a pixel apart.
 const EDGE_TOLERANCE: f64 = 2.0;
 
+// Where a dragged window's edges ended up, for each edge that moved.
+struct Edges {
+    left: Option<f64>,
+    right: Option<f64>,
+    top: Option<f64>,
+    bottom: Option<f64>,
+}
+
 #[derive(Debug)]
 enum Node {
     Leaf(u32),
@@ -171,6 +179,37 @@ impl Tree {
     pub fn swap(&mut self, a: u32, b: u32) {
         if let Some(root) = &mut self.root {
             root.swap(a, b);
+        }
+    }
+
+    /// Applies a mouse drag that left `wid` at `frame`. A resize moves the
+    /// nearest divider on each side that changed, and a move swaps it with
+    /// the window under `point`.
+    pub fn drag(&mut self, wid: u32, frame: Rect, point: (f64, f64), area: Rect, gap: f64) {
+        let rects = self.layout(area, gap);
+        let Some(&(_, old)) = rects.iter().find(|&&(w, _)| w == wid) else {
+            return;
+        };
+        let Some(root) = &mut self.root else {
+            return;
+        };
+
+        let changed = |new: f64, old: f64| ((new - old).abs() > EDGE_TOLERANCE).then_some(new);
+        let mut edges = Edges {
+            left: changed(frame.x, old.x),
+            right: changed(frame.max_x(), old.max_x()),
+            top: changed(frame.y, old.y),
+            bottom: changed(frame.max_y(), old.max_y()),
+        };
+
+        let is_resize = changed(frame.w, old.w).is_some() || changed(frame.h, old.h).is_some();
+        if is_resize {
+            root.fit(wid, area, gap, &mut edges);
+            return;
+        }
+
+        if let Some(&(other, _)) = rects.iter().find(|&&(w, r)| w != wid && r.contains(point)) {
+            root.swap(wid, other);
         }
     }
 
@@ -289,6 +328,41 @@ impl Node {
                 second.swap(a, b);
             }
         }
+    }
+
+    // Whether `wid` is below this node. Recursion returns from the leaf
+    // upward, so each edge moves the nearest divider on its side.
+    fn fit(&mut self, wid: u32, r: Rect, gap: f64, edges: &mut Edges) -> bool {
+        let Node::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return matches!(self, Node::Leaf(w) if *w == wid);
+        };
+
+        let (a, b) = split(r, *axis, *ratio, gap);
+        let is_first = first.fit(wid, a, gap, edges);
+        if !is_first && !second.fit(wid, b, gap, edges) {
+            return false;
+        }
+
+        let (start, avail) = match axis {
+            Axis::Horizontal => (r.x, (r.w - gap).max(2.0)),
+            Axis::Vertical => (r.y, (r.h - gap).max(2.0)),
+        };
+        let offset = match (axis, is_first) {
+            (Axis::Horizontal, true) => edges.right.take().map(|e| e - start),
+            (Axis::Horizontal, false) => edges.left.take().map(|e| e - start - gap),
+            (Axis::Vertical, true) => edges.bottom.take().map(|e| e - start),
+            (Axis::Vertical, false) => edges.top.take().map(|e| e - start - gap),
+        };
+        if let Some(offset) = offset {
+            *ratio = (offset / avail).clamp(MIN_RATIO, MAX_RATIO);
+        }
+        true
     }
 
     // None: `wid` is not below this node. Some(moved): whether a divider moved.
@@ -499,6 +573,33 @@ mod tests {
             tree.resize(1, Dir::Left, 0.1);
         }
         assert_eq!(rect_of(&tree, 1).w, 100.0);
+    }
+
+    #[test]
+    fn drag_resizes_to_the_new_edge_or_swaps_on_drop() {
+        let mut tree = Tree::default();
+        tree.insert(1, None, AREA);
+        tree.insert(2, Some(1), AREA);
+        tree.insert(3, Some(2), AREA);
+
+        // 1 fills the left half. Dragging its right edge to x=300 moves the
+        // root divider, and 2 and 3 follow on the right.
+        let dragged = Rect {
+            w: 300.0,
+            ..rect_of(&tree, 1)
+        };
+        tree.drag(1, dragged, (0.0, 0.0), AREA, 0.0);
+        assert_eq!(rect_of(&tree, 1).w, 300.0);
+        assert_eq!(rect_of(&tree, 2).x, 300.0);
+
+        // A same-size move dropped on 3 swaps the two.
+        let target = rect_of(&tree, 3);
+        let moved = Rect {
+            x: 500.0,
+            ..rect_of(&tree, 1)
+        };
+        tree.drag(1, moved, (target.x + 10.0, target.y + 10.0), AREA, 0.0);
+        assert_eq!(rect_of(&tree, 1), target);
     }
 
     #[test]

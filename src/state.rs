@@ -2,11 +2,12 @@
 //! model, then `plan` sends every visible window's desired placement to its
 //! app's worker, which skips whatever is already true.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use objc2_core_graphics::{CGWindowListCreate, CGWindowListOption};
 use tracing::{debug, info, warn};
 
 use crate::bsp::{Dir, Rect, Tree};
@@ -71,6 +72,8 @@ pub struct State {
     /// The app whose focused window just closed. Its next focus report is
     /// macOS picking a replacement, which must not switch workspace.
     closed: Option<i32>,
+    /// Where the mouse was last released, the drop point of a drag.
+    mouse_up: (f64, f64),
     /// Set until the incoming windows of a switch are placed. Nothing parks
     /// meanwhile.
     switching_to: Option<usize>,
@@ -87,6 +90,7 @@ impl State {
             active: 0,
             frontmost: None,
             closed: None,
+            mouse_up: (0.0, 0.0),
             switching_to: None,
         }
     }
@@ -116,6 +120,7 @@ impl State {
             Event::AppActivated { pid } => {
                 self.frontmost = Some(pid);
                 worker::send(pid, Job::QueryFocus);
+                self.reconcile();
             }
             Event::AppHidden { pid, is_hidden } => {
                 if let Some(app) = self.apps.get_mut(&pid) {
@@ -154,6 +159,21 @@ impl State {
                 for &pid in self.apps.keys() {
                     worker::send(pid, Job::Rescan);
                 }
+                self.reconcile();
+            }
+            Event::WindowDragged { wid, frame } => self.on_dragged(wid, frame),
+            Event::MouseDown => {
+                for &pid in self.apps.keys() {
+                    worker::send(pid, Job::MouseDown);
+                }
+            }
+            Event::MouseUp { x, y } => {
+                self.mouse_up = (x, y);
+                for &pid in self.apps.keys() {
+                    worker::send(pid, Job::MouseUp);
+                }
+                // A click can close a window without focusing it first.
+                self.reconcile();
             }
             Event::Display(display) => self.display = Some(display),
             Event::SwitchReady { target } => {
@@ -255,6 +275,19 @@ impl State {
         if !has_window_here {
             self.switch_to(workspace, false);
         }
+    }
+
+    fn on_dragged(&mut self, wid: u32, frame: Rect) {
+        let Some(display) = self.display else {
+            return;
+        };
+        let area = self.area(display);
+        let ws = &mut self.workspaces[self.active];
+        if !ws.tree.contains(wid) || ws.zoomed.is_some() {
+            return;
+        }
+
+        ws.tree.drag(wid, frame, self.mouse_up, area, self.config.gaps);
     }
 
     fn on_command(&mut self, command: Command) {
@@ -501,6 +534,23 @@ impl State {
             jobs.push((window.pid, job));
         }
         jobs
+    }
+
+    /// Forgets windows the window server no longer has. Close notifications
+    /// get lost, and a lost one would leave an empty tile for good.
+    fn reconcile(&self) {
+        let Some(list) = CGWindowListCreate(CGWindowListOption::OptionAll, 0) else {
+            return;
+        };
+        let alive: HashSet<u32> = (0..list.count())
+            .filter_map(|i| u32::try_from(unsafe { list.value_at_index(i) }.addr()).ok())
+            .collect();
+
+        for (&wid, window) in &self.windows {
+            if !alive.contains(&wid) {
+                worker::send(window.pid, Job::Destroyed { wid });
+            }
+        }
     }
 
     fn area(&self, display: Display) -> Rect {

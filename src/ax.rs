@@ -35,6 +35,7 @@ pub const APPLICATION_SHOWN: &str = "AXApplicationShown";
 pub const ELEMENT_DESTROYED: &str = "AXUIElementDestroyed";
 pub const WINDOW_MINIATURIZED: &str = "AXWindowMiniaturized";
 pub const WINDOW_DEMINIATURIZED: &str = "AXWindowDeminiaturized";
+pub const WINDOW_MOVED: &str = "AXWindowMoved";
 pub const WINDOW_RESIZED: &str = "AXWindowResized";
 
 #[link(name = "ApplicationServices", kind = "framework")]

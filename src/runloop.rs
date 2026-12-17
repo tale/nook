@@ -137,14 +137,20 @@ fn add_status_item(mtm: MainThreadMarker) {
 }
 
 fn install_tap() {
-    let mask = 1u64 << CGEventType::KeyDown.0;
+    let mask = [
+        CGEventType::KeyDown,
+        CGEventType::LeftMouseDown,
+        CGEventType::LeftMouseUp,
+    ]
+    .iter()
+    .fold(0u64, |mask, kind| mask | 1 << kind.0);
     let tap = unsafe {
         CGEvent::tap_create(
             CGEventTapLocation::SessionEventTap,
             CGEventTapPlacement::HeadInsertEventTap,
             CGEventTapOptions::Default,
             mask,
-            Some(on_key),
+            Some(on_event),
             ptr::null_mut(),
         )
     };
@@ -171,7 +177,7 @@ fn install_tap() {
     );
 }
 
-unsafe extern "C-unwind" fn on_key(
+unsafe extern "C-unwind" fn on_event(
     _proxy: CGEventTapProxy,
     kind: CGEventType,
     event: NonNull<CGEvent>,
@@ -185,11 +191,21 @@ unsafe extern "C-unwind" fn on_key(
         return event.as_ptr();
     }
 
-    if kind != CGEventType::KeyDown {
-        return event.as_ptr();
+    let cg_event = unsafe { event.as_ref() };
+    match kind {
+        CGEventType::KeyDown => {}
+        CGEventType::LeftMouseDown => {
+            emit(Event::MouseDown);
+            return event.as_ptr();
+        }
+        CGEventType::LeftMouseUp => {
+            let point = CGEvent::location(Some(cg_event));
+            emit(Event::MouseUp { x: point.x, y: point.y });
+            return event.as_ptr();
+        }
+        _ => return event.as_ptr(),
     }
 
-    let cg_event = unsafe { event.as_ref() };
     let field = CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventKeycode);
     let Ok(keycode) = u16::try_from(field) else {
         return event.as_ptr();

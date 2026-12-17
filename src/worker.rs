@@ -36,14 +36,18 @@ const APP_NOTIFICATIONS: [&str; 4] = [
     ax::APPLICATION_SHOWN,
 ];
 
-// Entering and leaving native full screen has no notification of its own,
-// but both resize the window.
-const WINDOW_NOTIFICATIONS: [&str; 4] = [
+// Moves and resizes reveal mouse drags. Entering and leaving native full
+// screen has no notification of its own, but both resize the window.
+const WINDOW_NOTIFICATIONS: [&str; 5] = [
     ax::ELEMENT_DESTROYED,
     ax::WINDOW_MINIATURIZED,
     ax::WINDOW_DEMINIATURIZED,
+    ax::WINDOW_MOVED,
     ax::WINDOW_RESIZED,
 ];
+
+// Apps round frames, so a window this close to its placement was not dragged.
+const DRAG_TOLERANCE: f64 = 2.0;
 
 pub enum Job {
     Track(Element),
@@ -55,9 +59,15 @@ pub enum Job {
         wid: u32,
         is_minimized: bool,
     },
+    Moved {
+        wid: u32,
+    },
     Resized {
         wid: u32,
     },
+    MouseDown,
+    /// Reports windows the mouse moved away from their placement.
+    MouseUp,
     /// Tracks windows that were on another Space, and re-reads full-screen
     /// state for known ones.
     Rescan,
@@ -99,6 +109,8 @@ pub fn spawn(pid: i32) {
         placed: HashMap::new(),
         fullscreen: HashSet::new(),
         focused: None,
+        is_mouse_down: false,
+        dragged: HashSet::new(),
         pending: Vec::new(),
         setup_attempts: 0,
         next_setup: Some(Instant::now()),
@@ -173,6 +185,9 @@ struct Worker {
     placed: HashMap<u32, Placed>,
     fullscreen: HashSet<u32>,
     focused: Option<u32>,
+    is_mouse_down: bool,
+    /// Windows moved or resized while the mouse was down.
+    dragged: HashSet<u32>,
     pending: Vec<Pending>,
     setup_attempts: u32,
     next_setup: Option<Instant>,
@@ -210,6 +225,7 @@ impl Worker {
         // one per window matters.
         let mut ops: Vec<(u32, Op)> = Vec::new();
         let mut to_check = HashSet::new();
+        let mut is_mouse_up = false;
         let mut flushes = Vec::new();
 
         for job in jobs {
@@ -222,9 +238,25 @@ impl Worker {
                         emit(Event::WindowMinimized { wid, is_minimized });
                     }
                 }
+                Job::Moved { wid } => {
+                    if self.is_mouse_down {
+                        self.dragged.insert(wid);
+                    }
+                }
                 // A drag sends dozens, and one check per window is enough.
                 Job::Resized { wid } => {
                     to_check.insert(wid);
+                    if self.is_mouse_down {
+                        self.dragged.insert(wid);
+                    }
+                }
+                Job::MouseDown => {
+                    self.is_mouse_down = true;
+                    self.dragged.clear();
+                }
+                Job::MouseUp => {
+                    self.is_mouse_down = false;
+                    is_mouse_up = true;
                 }
                 Job::Rescan => self.rescan(&mut to_check),
                 Job::SetFrame { wid, rect } => queue(&mut ops, wid, Op::Frame(rect)),
@@ -238,6 +270,9 @@ impl Worker {
         self.apply(ops);
         for wid in to_check {
             self.check_fullscreen(wid);
+        }
+        if is_mouse_up {
+            self.report_dragged();
         }
         for tx in flushes {
             let _ = tx.send(());
@@ -382,6 +417,36 @@ impl Worker {
                 }
                 _ => self.track(element, 0),
             }
+        }
+    }
+
+    // Waits for mouse up, since a drag sends dozens of moves. Windows the app
+    // moved itself, without a mouse drag, are never reported.
+    fn report_dragged(&mut self) {
+        for wid in std::mem::take(&mut self.dragged) {
+            let Some(Placed::Frame(placed)) = self.placed.get(&wid).copied() else {
+                continue;
+            };
+            let Some(frame) = self.windows.get(&wid).and_then(Element::frame) else {
+                continue;
+            };
+
+            let is_moved = [
+                (frame.x, placed.x),
+                (frame.y, placed.y),
+                (frame.w, placed.w),
+                (frame.h, placed.h),
+            ]
+            .iter()
+            .any(|(now, then)| (now - then).abs() > DRAG_TOLERANCE);
+            if !is_moved {
+                continue;
+            }
+
+            // State answers with a placement, which must be written even if it
+            // matches the last one.
+            self.placed.remove(&wid);
+            emit(Event::WindowDragged { wid, frame });
         }
     }
 
@@ -538,6 +603,7 @@ unsafe extern "C" fn on_notification(_observer: CFTypeRef, element: CFTypeRef, n
             wid,
             is_minimized: false,
         },
+        ax::WINDOW_MOVED => Job::Moved { wid },
         ax::WINDOW_RESIZED => Job::Resized { wid },
         _ => return,
     };

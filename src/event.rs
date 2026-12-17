@@ -56,6 +56,18 @@ pub enum Event {
     Focused {
         wid: u32,
     },
+    /// The user moved or resized a tiled window with the mouse, leaving it at
+    /// `frame`.
+    WindowDragged {
+        wid: u32,
+        frame: Rect,
+    },
+    MouseDown,
+    /// The cursor position is in AX coordinates.
+    MouseUp {
+        x: f64,
+        y: f64,
+    },
     /// macOS moved to another Space, which entering or leaving native full
     /// screen always does. It may also reveal windows nook could not see.
     SpaceChanged,
