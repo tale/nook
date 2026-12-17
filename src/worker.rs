@@ -420,7 +420,7 @@ impl Worker {
             return;
         };
 
-        // Most syncs change nothing, so no-ops return before any AX call.
+        // Most placements change nothing, so no-ops return before any AX call.
         let (target, current, next) = match (op, self.placed.get(&wid).copied()) {
             (Op::Frame(rect), Some(Placed::Frame(now))) if now == rect => return,
             (Op::Frame(rect), now) => (rect, now.map(Placed::on_screen), Placed::Frame(rect)),

@@ -1,6 +1,6 @@
-//! All window-manager state, owned by one task. Each event changes the model,
-//! then `sync` sends every visible window's desired placement to its app's
-//! worker, which skips whatever is already true.
+//! All window-manager state, owned by the state thread. Each event changes the
+//! model, then `plan` sends every visible window's desired placement to its
+//! app's worker, which skips whatever is already true.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};

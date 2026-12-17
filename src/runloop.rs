@@ -1,6 +1,6 @@
-//! Main thread: the hotkey event tap, app lifecycle notifications, display
-//! changes, AX observer delivery, and the menu bar workspace number.
-//! Everything here only forwards events.
+//! Main thread: the hotkey event tap, app and Space notifications, display
+//! changes, and AX observer delivery, which only forward events. Also the menu
+//! bar item, which shows the workspace number and the Secure Input lock.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -8,13 +8,15 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{LazyLock, RwLock};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSRunningApplication, NSScreen, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
+    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage, NSRunningApplication, NSScreen,
+    NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
     NSWorkspaceDidTerminateApplicationNotification,
 };
@@ -24,7 +26,7 @@ use objc2_core_graphics::{
     CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName, NSString};
-use tracing::error;
+use tracing::{error, info, warn};
 
 use crate::bsp::Rect;
 use crate::config::{Command, Hotkey, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
@@ -34,6 +36,14 @@ static BINDS: LazyLock<RwLock<HashMap<Hotkey, Command>>> = LazyLock::new(Default
 
 // The tap, kept to re-enable it after macOS disables it for a slow callback.
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+
+// macOS sends no notification when Secure Input turns on or off.
+const SECURE_INPUT_POLL: Duration = Duration::from_secs(1);
+
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> bool;
+}
 
 thread_local! {
     // AppKit objects stay on the main thread.
@@ -50,6 +60,7 @@ pub fn run(mtm: MainThreadMarker) -> ! {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     add_status_item(mtm);
+    std::thread::spawn(watch_secure_input);
 
     report_display(mtm);
     install_tap();
@@ -62,9 +73,41 @@ pub fn run(mtm: MainThreadMarker) -> ! {
     std::process::exit(0)
 }
 
-/// Shows workspace `n` in the menu bar. Safe from any thread: AppKit wants the
-/// main thread, so the update runs there.
+/// Shows workspace `n` in the menu bar. Safe from any thread.
 pub fn show_workspace(n: usize) {
+    update_button(move |button| button.setTitle(&NSString::from_str(&n.to_string())));
+}
+
+// While any app holds Secure Input, the event tap gets no keys. Nothing works
+// around that, so the lock says why hotkeys stopped.
+fn watch_secure_input() {
+    let mut was_on = false;
+    loop {
+        std::thread::sleep(SECURE_INPUT_POLL);
+
+        let is_on = unsafe { IsSecureEventInputEnabled() };
+        if is_on == was_on {
+            continue;
+        }
+        was_on = is_on;
+
+        if is_on {
+            warn!("Secure Input is on, hotkeys are paused");
+        } else {
+            info!("Secure Input is off");
+        }
+        update_button(move |button| {
+            let lock = NSString::from_str("lock.fill");
+            let image = is_on
+                .then(|| NSImage::imageWithSystemSymbolName_accessibilityDescription(&lock, None))
+                .flatten();
+            button.setImage(image.as_deref());
+        });
+    }
+}
+
+// AppKit wants the main thread, so the update runs there.
+fn update_button(update: impl Fn(&NSStatusBarButton) + 'static) {
     let Some(main) = CFRunLoop::main() else {
         return;
     };
@@ -75,7 +118,7 @@ pub fn show_workspace(n: usize) {
         };
         STATUS_ITEM.with(|cell| {
             if let Some(button) = cell.get().and_then(|item| item.button(mtm)) {
-                button.setTitle(&NSString::from_str(&n.to_string()));
+                update(&button);
             }
         });
     });
@@ -88,6 +131,7 @@ fn add_status_item(mtm: MainThreadMarker) {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
         button.setTitle(&NSString::from_str("1"));
+        button.setImagePosition(NSCellImagePosition::ImageLeft);
     }
     STATUS_ITEM.with(|cell| cell.set(item).ok());
 }

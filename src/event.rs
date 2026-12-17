@@ -1,5 +1,5 @@
-//! Events into the state task. Producers are the main run loop (hotkeys, app
-//! lifecycle, displays) and the per-app AX workers.
+//! Events into the state thread. Producers are the main run loop (hotkeys, app
+//! lifecycle, Spaces, displays), the per-app AX workers, and the signal waiter.
 
 use std::sync::OnceLock;
 
