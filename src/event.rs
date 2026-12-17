@@ -39,6 +39,8 @@ pub enum Event {
         frame: Rect,
         is_minimized: bool,
         is_fullscreen: bool,
+        /// Not meant to be tiled, such as a dialog or a panel.
+        is_dialog: bool,
     },
     WindowGone {
         wid: u32,

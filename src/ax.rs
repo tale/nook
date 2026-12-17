@@ -46,6 +46,7 @@ unsafe extern "C" {
     fn AXUIElementSetAttributeValue(element: CFTypeRef, attribute: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXUIElementPerformAction(element: CFTypeRef, action: CFTypeRef) -> i32;
     fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
+    fn AXUIElementIsAttributeSettable(element: CFTypeRef, attribute: CFTypeRef, settable: *mut u8) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXObserverCreate(pid: i32, callback: ObserverCallback, observer: *mut CFTypeRef) -> i32;
     fn AXObserverAddNotification(
@@ -179,6 +180,12 @@ impl Element {
         let err = unsafe { AXUIElementCopyAttributeValue(self.raw(), ptr(&*attr("AXRole")), &raw mut value) };
         drop(Owned::create(value));
         err == AX_ERROR_INVALID_UI_ELEMENT
+    }
+
+    pub fn is_settable(&self, name: &'static str) -> bool {
+        let mut settable = 0u8;
+        let err = unsafe { AXUIElementIsAttributeSettable(self.raw(), ptr(&*attr(name)), &raw mut settable) };
+        err == AX_SUCCESS && settable != 0
     }
 
     pub fn string(&self, name: &'static str) -> Option<String> {

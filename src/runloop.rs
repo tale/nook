@@ -1,6 +1,7 @@
 //! Main thread: the hotkey event tap, app and Space notifications, display
-//! changes, and AX observer delivery, which only forward events. Also the menu
-//! bar item, which shows the workspace number and the Secure Input lock.
+//! changes, and AX observer delivery, which only forward events. Also nook's
+//! own UI: the menu bar item, which shows the workspace number and the Secure
+//! Input lock, and the invisible anchor window.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -11,23 +12,24 @@ use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 use block2::RcBlock;
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSImage, NSRunningApplication, NSScreen,
-    NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
-    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCellImagePosition, NSImage,
+    NSRunningApplication, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
 };
 use objc2_core_foundation::{CFMachPort, CFRunLoop, CGRect, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback, CGEvent, CGEventField,
     CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName, NSString};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName, NSPoint, NSRect, NSSize, NSString};
 use tracing::{error, info, warn};
 
+use crate::ax::Element;
 use crate::bsp::Rect;
 use crate::config::{Command, Hotkey, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
 use crate::event::{Display, Event, emit};
@@ -48,6 +50,7 @@ unsafe extern "C" {
 thread_local! {
     // AppKit objects stay on the main thread.
     static STATUS_ITEM: OnceCell<Retained<NSStatusItem>> = const { OnceCell::new() };
+    static ANCHOR: OnceCell<Retained<NSWindow>> = const { OnceCell::new() };
 }
 
 pub fn set_binds(binds: HashMap<Hotkey, Command>) {
@@ -60,6 +63,7 @@ pub fn run(mtm: MainThreadMarker) -> ! {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     add_status_item(mtm);
+    add_anchor(mtm);
     std::thread::spawn(watch_secure_input);
 
     report_display(mtm);
@@ -71,6 +75,24 @@ pub fn run(mtm: MainThreadMarker) -> ! {
 
     app.run();
     std::process::exit(0)
+}
+
+/// Brings nook to the front with its anchor window as the key window. Never
+/// call it from the main thread, which answers the AX message it sends.
+pub fn focus_anchor() {
+    on_main(|_| {
+        ANCHOR.with(|cell| {
+            if let Some(window) = cell.get() {
+                window.makeKeyAndOrderFront(None);
+            }
+        });
+    });
+
+    // An app asking to activate itself is refused unless the active app
+    // yields, but AX may bring any app to the front, nook included.
+    if let Some(nook) = Element::application(std::process::id().cast_signed()) {
+        nook.set_bool("AXFrontmost", true);
+    }
 }
 
 /// Shows workspace `n` in the menu bar. Safe from any thread.
@@ -106,25 +128,55 @@ fn watch_secure_input() {
     }
 }
 
-// AppKit wants the main thread, so the update runs there.
 fn update_button(update: impl Fn(&NSStatusBarButton) + 'static) {
-    let Some(main) = CFRunLoop::main() else {
-        return;
-    };
-
-    let block = RcBlock::new(move || {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
+    on_main(move |mtm| {
         STATUS_ITEM.with(|cell| {
             if let Some(button) = cell.get().and_then(|item| item.button(mtm)) {
                 update(&button);
             }
         });
     });
+}
+
+// AppKit wants the main thread, so the work runs there.
+fn on_main(work: impl Fn(MainThreadMarker) + 'static) {
+    let Some(main) = CFRunLoop::main() else {
+        return;
+    };
+
+    let block = RcBlock::new(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            work(mtm);
+        }
+    });
 
     unsafe { main.perform_block(kCFRunLoopCommonModes.map(|mode| &**mode), Some(&block)) };
     main.wake_up();
+}
+
+// A window stays on the Space it was ordered in, the desktop at login. An
+// invisible one gives an empty workspace something to focus, which also
+// brings macOS back from a full-screen Space. Titled, because borderless
+// windows cannot become key.
+fn add_anchor(mtm: MainThreadMarker) {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setAlphaValue(0.0);
+    window.setHasShadow(false);
+    window.setIgnoresMouseEvents(true);
+    window.setExcludedFromWindowsMenu(true);
+    window.setCollectionBehavior(NSWindowCollectionBehavior::IgnoresCycle);
+    window.orderBack(None);
+    ANCHOR.with(|cell| cell.set(window).ok());
 }
 
 fn add_status_item(mtm: MainThreadMarker) {

@@ -137,7 +137,8 @@ impl State {
                 frame,
                 is_minimized,
                 is_fullscreen,
-            } => self.on_window_ready(pid, wid, frame, is_minimized, is_fullscreen),
+                is_dialog,
+            } => self.on_window_ready(pid, wid, frame, is_minimized, is_fullscreen, is_dialog),
             Event::WindowGone { wid } => {
                 let closed = self.windows.get(&wid).map(|w| w.pid);
                 let was_focused = self.workspaces[self.active].focused == Some(wid);
@@ -147,9 +148,7 @@ impl State {
                 // on another workspace.
                 if was_focused {
                     self.closed = closed;
-                    if let Some(next) = self.focus_candidate(self.active) {
-                        self.focus(next);
-                    }
+                    self.focus_here();
                 }
             }
             Event::WindowMinimized { wid, is_minimized } => self.update(wid, |w| w.is_minimized = is_minimized),
@@ -217,7 +216,15 @@ impl State {
         }
     }
 
-    fn on_window_ready(&mut self, pid: i32, wid: u32, frame: Rect, is_minimized: bool, is_fullscreen: bool) {
+    fn on_window_ready(
+        &mut self,
+        pid: i32,
+        wid: u32,
+        frame: Rect,
+        is_minimized: bool,
+        is_fullscreen: bool,
+        is_dialog: bool,
+    ) {
         if self.windows.contains_key(&wid) {
             return;
         }
@@ -238,7 +245,7 @@ impl State {
             workspace: rule
                 .and_then(|r| r.workspace)
                 .map_or(self.active, |n| usize::from(n) - 1),
-            is_floating: rule.is_some_and(|r| r.float),
+            is_floating: is_dialog || rule.is_some_and(|r| r.float),
             is_minimized,
             is_hidden: app.is_hidden,
             is_fullscreen,
@@ -359,8 +366,8 @@ impl State {
 
         self.active = target;
         self.switching_to = Some(target);
-        if should_focus && let Some(wid) = self.focus_candidate(target) {
-            self.focus(wid);
+        if should_focus {
+            self.focus_here();
         }
 
         runloop::show_workspace(target + 1);
@@ -394,10 +401,7 @@ impl State {
 
         self.update(wid, |w| w.workspace = target);
         self.workspaces[target].focused = Some(wid);
-
-        if let Some(next) = self.focus_candidate(self.active) {
-            self.focus(next);
-        }
+        self.focus_here();
     }
 
     fn reload(&mut self) {
@@ -463,6 +467,16 @@ impl State {
         ws.tree.remove(wid);
         if ws.zoomed == Some(wid) {
             ws.zoomed = None;
+        }
+    }
+
+    /// Focuses a window on the active workspace. With none, nook's own window
+    /// takes focus, so typing reaches no hidden window, and macOS leaves a
+    /// full-screen Space for the desktop.
+    fn focus_here(&mut self) {
+        match self.focus_candidate(self.active) {
+            Some(wid) => self.focus(wid),
+            None => runloop::focus_anchor(),
         }
     }
 
@@ -659,6 +673,7 @@ mod tests {
             },
             is_minimized: false,
             is_fullscreen: false,
+            is_dialog: false,
         });
     }
 

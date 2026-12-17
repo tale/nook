@@ -46,6 +46,13 @@ const WINDOW_NOTIFICATIONS: [&str; 5] = [
     ax::WINDOW_RESIZED,
 ];
 
+const TITLE_BAR_BUTTONS: [&str; 4] = [
+    "AXCloseButton",
+    "AXMinimizeButton",
+    "AXZoomButton",
+    "AXFullScreenButton",
+];
+
 // Apps round frames, so a window this close to its placement was not dragged.
 const DRAG_TOLERANCE: f64 = 2.0;
 
@@ -172,6 +179,7 @@ enum Inspect {
         frame: Rect,
         is_minimized: bool,
         is_fullscreen: bool,
+        is_dialog: bool,
     },
     NotReady,
     Ignore,
@@ -332,12 +340,13 @@ impl Worker {
             return;
         };
 
-        match inspect(&element) {
+        match inspect(&element, &self.app) {
             Inspect::Ready {
                 wid,
                 frame,
                 is_minimized,
                 is_fullscreen,
+                is_dialog,
             } => {
                 if self.windows.contains_key(&wid) {
                     return;
@@ -357,6 +366,7 @@ impl Worker {
                     frame,
                     is_minimized,
                     is_fullscreen,
+                    is_dialog,
                 });
             }
             Inspect::NotReady if attempts < READY_ATTEMPTS => self.pending.push(Pending {
@@ -547,7 +557,7 @@ fn queue(ops: &mut Vec<(u32, Op)>, wid: u32, op: Op) {
     ops.push((wid, op));
 }
 
-fn inspect(element: &Element) -> Inspect {
+fn inspect(element: &Element, app: &Element) -> Inspect {
     let Some(wid) = element.window_id() else {
         return Inspect::NotReady;
     };
@@ -558,23 +568,48 @@ fn inspect(element: &Element) -> Inspect {
         None => return Inspect::NotReady,
     }
 
-    // Dialogs, panels, and popovers stay unmanaged.
-    match element.string("AXSubrole").as_deref() {
-        Some("AXStandardWindow") => {}
+    let is_standard = match element.string("AXSubrole").as_deref() {
+        Some("AXStandardWindow") => true,
         None | Some("AXUnknown") => return Inspect::NotReady,
-        Some(_) => return Inspect::Ignore,
+        Some(_) => false,
+    };
+
+    // Tooltips, menus, and popovers are windows to AX too, but have no title
+    // bar buttons.
+    if !is_standard && !TITLE_BAR_BUTTONS.iter().any(|&b| element.element(b).is_some()) {
+        return Inspect::Ignore;
     }
 
     let Some(frame) = element.frame() else {
         return Inspect::NotReady;
     };
 
+    let is_minimized = element.bool("AXMinimized") == Some(true);
+    let is_fullscreen = element.bool("AXFullScreen") == Some(true);
+
+    // Minimized windows, full-screen windows, and hidden apps' windows can
+    // report a dialog subrole or disabled buttons, so they count as regular
+    // windows.
+    let is_reliable = !is_minimized && !is_fullscreen && app.bool("AXHidden") != Some(true);
+    let is_dialog = is_reliable && (!is_standard || is_small_by_design(element));
+
     Inspect::Ready {
         wid,
         frame,
-        is_minimized: element.bool("AXMinimized") == Some(true),
-        is_fullscreen: element.bool("AXFullScreen") == Some(true),
+        is_minimized,
+        is_fullscreen,
+        is_dialog,
     }
+}
+
+// Modal windows, fixed-size windows, and windows that cannot go full screen,
+// such as settings and progress windows, are not meant to be big.
+fn is_small_by_design(element: &Element) -> bool {
+    let can_go_fullscreen = element
+        .element("AXFullScreenButton")
+        .is_some_and(|button| button.bool("AXEnabled") == Some(true));
+
+    element.bool("AXModal") == Some(true) || !element.is_settable("AXSize") || !can_go_fullscreen
 }
 
 // Runs on the main run loop: forward only, never message the app here. Every
