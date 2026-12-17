@@ -10,11 +10,12 @@
 # send <1-9>, float, fullscreen, balance, toggle-split, reload, quit.
 #
 # Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
-# float its windows or send them to a workspace:
+# float its windows, send them to a workspace, or make them sticky, floating
+# on every workspace:
 #
 #   [[rule]]
 #   app = "com.apple.finder"
-#   float = true
+#   sticky = true
 
 gaps = 4
 

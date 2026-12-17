@@ -30,6 +30,8 @@ struct Window {
     pid: i32,
     workspace: usize,
     is_floating: bool,
+    /// Follows every switch while it floats.
+    is_sticky: bool,
     is_minimized: bool,
     is_hidden: bool,
     /// In its own Space, where nook neither places nor parks it.
@@ -245,7 +247,8 @@ impl State {
             workspace: rule
                 .and_then(|r| r.workspace)
                 .map_or(self.active, |n| usize::from(n) - 1),
-            is_floating: is_dialog || rule.is_some_and(|r| r.float),
+            is_floating: is_dialog || rule.is_some_and(|r| r.float || r.sticky),
+            is_sticky: rule.is_some_and(|r| r.sticky),
             is_minimized,
             is_hidden: app.is_hidden,
             is_fullscreen,
@@ -364,6 +367,18 @@ impl State {
             return;
         }
 
+        let is_sticky = |w: &Window| w.is_sticky && w.is_floating;
+        let sticky_focus = self.workspaces[self.active]
+            .focused
+            .filter(|wid| self.windows.get(wid).is_some_and(is_sticky));
+        for wid in self.windows_where(is_sticky) {
+            self.update(wid, |w| w.workspace = target);
+        }
+        // A focused sticky window comes along, so keep it focused.
+        if sticky_focus.is_some() {
+            self.workspaces[target].focused = sticky_focus;
+        }
+
         self.active = target;
         self.switching_to = Some(target);
         if should_focus {
@@ -398,6 +413,9 @@ impl State {
         let Some(wid) = self.workspaces[self.active].focused else {
             return;
         };
+        if self.windows.get(&wid).is_some_and(|w| w.is_sticky && w.is_floating) {
+            return;
+        }
 
         self.update(wid, |w| w.workspace = target);
         self.workspaces[target].focused = Some(wid);
@@ -643,7 +661,14 @@ mod tests {
         config.rules.push(Rule {
             app: "two".into(),
             float: false,
+            sticky: false,
             workspace: Some(2),
+        });
+        config.rules.push(Rule {
+            app: "sticky".into(),
+            float: false,
+            sticky: true,
+            workspace: None,
         });
 
         let mut state = State::new(config);
@@ -651,7 +676,7 @@ mod tests {
             visible: SCREEN,
             bounds: SCREEN,
         }));
-        for (pid, bundle_id) in [(1, "one"), (2, "two")] {
+        for (pid, bundle_id) in [(1, "one"), (2, "two"), (3, "sticky")] {
             let app = App {
                 bundle_id: bundle_id.into(),
                 is_hidden: false,
@@ -726,6 +751,31 @@ mod tests {
             is_hidden: true,
         });
         assert!(places(&state).is_empty());
+    }
+
+    #[test]
+    fn sticky_windows_float_on_every_workspace() {
+        let mut state = state();
+        ready(&mut state, 3, 30);
+        assert_eq!(places(&state)[&30], Place::Show);
+
+        state.handle(Event::Command(Command::Workspace(2)));
+        state.handle(Event::SwitchReady { target: 1 });
+        assert_eq!(places(&state)[&30], Place::Show);
+
+        state.handle(Event::Focused { wid: 30 });
+        state.handle(Event::Command(Command::Send(3)));
+        assert_eq!(places(&state)[&30], Place::Show);
+
+        state.handle(Event::Command(Command::Workspace(1)));
+        state.handle(Event::SwitchReady { target: 0 });
+        assert_eq!(state.workspaces[0].focused, Some(30));
+
+        // Tiled, it stays put like any other.
+        state.handle(Event::Command(Command::Float));
+        state.handle(Event::Command(Command::Workspace(2)));
+        state.handle(Event::SwitchReady { target: 1 });
+        assert_eq!(places(&state)[&30], Place::Park);
     }
 
     #[test]

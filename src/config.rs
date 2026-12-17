@@ -45,6 +45,9 @@ pub struct Rule {
     pub app: String,
     #[serde(default)]
     pub float: bool,
+    /// Floats and shows on every workspace.
+    #[serde(default)]
+    pub sticky: bool,
     pub workspace: Option<u8>,
 }
 
