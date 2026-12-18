@@ -104,6 +104,7 @@ jobs:
           formula-name: nook
           formula-path: Casks/nook.rb
           homebrew-tap: tale/homebrew-tap
+          push-to: tale/homebrew-tap
           tag-name: ${{ env.TAG }}
           download-url: https://github.com/tale/nook/releases/download/${{ env.TAG }}/${{ env.ARTIFACT }}
         env:
