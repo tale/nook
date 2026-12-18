@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release to build again, such as v0.1.0
+        required: true
 
 permissions:
   contents: write
@@ -10,6 +15,7 @@ permissions:
 
 jobs:
   release-please:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: release
     outputs:
@@ -31,13 +37,13 @@ jobs:
 
   build:
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: always() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: macos-26
     environment: release
     timeout-minutes: 45
     env:
-      TAG: ${{ needs.release-please.outputs.tag_name }}
-      ARTIFACT: nook-${{ needs.release-please.outputs.tag_name }}-aarch64-macos.zip
+      TAG: ${{ inputs.tag || needs.release-please.outputs.tag_name }}
+      ARTIFACT: nook-${{ inputs.tag || needs.release-please.outputs.tag_name }}-aarch64-macos.zip
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +56,8 @@ jobs:
       - name: Bundle
         run: scripts/bundle.sh
 
-      # rcodesign reads both from files, and wants the API key as JSON.
+      # rcodesign reads both from files, and wants the API key as JSON with
+      # the key's DER, which is the PEM without its armor.
       - name: Write signing material
         env:
           CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
@@ -59,7 +66,7 @@ jobs:
           PRIVATE_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY }}
         run: |
           base64 --decode <<<"$CERTIFICATE" > "$RUNNER_TEMP/developer-id.p12"
-          jq -n '{issuer_id: env.ISSUER_ID, key_id: env.KEY_ID, private_key: env.PRIVATE_KEY}' > "$RUNNER_TEMP/api-key.json"
+          jq -n '{issuer_id: env.ISSUER_ID, key_id: env.KEY_ID, private_key: (env.PRIVATE_KEY | gsub("-----[A-Z ]+-----|\\s"; ""))}' > "$RUNNER_TEMP/api-key.json"
 
       - name: Sign, notarize, and staple
         uses: indygreg/apple-code-sign-action@5e7a4a01fe4dffe948ef3bcf1f4538d963cb0c72 # v1.2
