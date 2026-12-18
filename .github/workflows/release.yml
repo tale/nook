@@ -1,7 +1,5 @@
 name: Release
 
-# release-please keeps a release PR open from conventional commits. Merging it
-# tags the version and creates the release, which the build then fills in.
 on:
   push:
     branches: [main]
@@ -13,13 +11,23 @@ permissions:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    environment: release
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
+      - name: Mint a token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: app
+        with:
+          client-id: "Iv23liki4UCydzX0wo2N"
+          private-key: ${{ secrets.TALE_APP_PRIVATE_KEY }}
+
       - name: Update the release PR or release
         uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         id: release
+        with:
+          token: ${{ steps.app.outputs.token }}
 
   build:
     needs: release-please
@@ -36,11 +44,11 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
-      - name: Install mise
-        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
 
       - name: Bundle
-        run: mise run bundle
+        run: scripts/bundle.sh
 
       # rcodesign reads both from files, and wants the API key as JSON.
       - name: Write signing material
