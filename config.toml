@@ -15,13 +15,16 @@
 #
 # nook reloads this file whenever it changes.
 #
-# Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
-# float its windows, send them to a workspace, or make them sticky, floating
-# on every workspace:
+# Apps, by bundle ID (`osascript -e 'id of app "Name"'`), can float, be
+# sticky (float on every workspace), or live on a workspace. An app that
+# floats and lives on a workspace floats there:
 #
-#   [[rule]]
-#   app = "com.apple.finder"
-#   sticky = true
+#   float = ["com.1password.1password"]
+#   sticky = ["com.apple.finder"]
+#
+#   [workspace]
+#   1 = ["com.mitchellh.ghostty"]
+#   6 = ["com.spotify.client", "notion.id"]
 
 gaps = 4
 

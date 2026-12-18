@@ -1282,18 +1282,16 @@ mod tests {
 
     fn state() -> State {
         let mut config = Config::defaults();
-        config.rules.push(Rule {
-            app: "two".into(),
-            float: false,
-            sticky: false,
+        let two = Rule {
             workspace: Some(2),
-        });
-        config.rules.push(Rule {
-            app: "sticky".into(),
-            float: false,
+            ..Rule::default()
+        };
+        let sticky = Rule {
             sticky: true,
-            workspace: None,
-        });
+            ..Rule::default()
+        };
+        config.rules.insert("two".into(), two);
+        config.rules.insert("sticky".into(), sticky);
 
         let mut state = State::new(config);
         state.handle(Event::Displays(vec![main()]));

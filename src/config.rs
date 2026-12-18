@@ -51,15 +51,11 @@ pub enum Command {
     Quit,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What happens to an app's windows.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Rule {
-    /// Bundle identifier, e.g. `com.apple.finder`.
-    pub app: String,
-    #[serde(default)]
     pub float: bool,
     /// Floats and shows on every workspace.
-    #[serde(default)]
     pub sticky: bool,
     pub workspace: Option<u8>,
 }
@@ -69,7 +65,8 @@ pub struct Config {
     pub gaps: f64,
     pub workspaces: u8,
     pub binds: HashMap<Hotkey, Command>,
-    pub rules: Vec<Rule>,
+    /// By bundle ID.
+    pub rules: HashMap<String, Rule>,
     /// Workspaces whose home is the secondary display. The rest live on the
     /// main one.
     pub secondary: Vec<u8>,
@@ -83,7 +80,12 @@ struct File {
     #[serde(default)]
     bind: BTreeMap<String, String>,
     #[serde(default)]
-    rule: Vec<Rule>,
+    float: Vec<String>,
+    #[serde(default)]
+    sticky: Vec<String>,
+    /// Apps by workspace number.
+    #[serde(default)]
+    workspace: BTreeMap<String, Vec<String>>,
     display: Option<DisplayHomes>,
 }
 
@@ -118,7 +120,7 @@ impl Config {
             gaps: 0.0,
             workspaces: MAX_WORKSPACES,
             binds: HashMap::new(),
-            rules: Vec::new(),
+            rules: HashMap::new(),
             secondary: Vec::new(),
         };
         // Covered by a test, so a failure here is a broken build, not bad input.
@@ -152,10 +154,38 @@ impl Config {
             binds.push((hotkey, command));
         }
 
-        for rule in &file.rule {
-            if rule.workspace.is_some_and(|n| !range.contains(&n)) {
-                return Err(format!("rule for {}: workspace must be 1-{count}", rule.app));
+        let mut rules: HashMap<String, Rule> = HashMap::new();
+        for (key, apps) in &file.workspace {
+            let n = key
+                .parse()
+                .ok()
+                .filter(|n| range.contains(n))
+                .ok_or_else(|| match key.as_str() {
+                    // Written below [workspace], they land in it.
+                    "float" | "sticky" => format!("{key} must come before the first [table]"),
+                    _ => format!("workspace {key} must be 1-{count}"),
+                })?;
+            for app in apps {
+                let rule = rules.entry(app.clone()).or_default();
+                if let Some(other) = rule.workspace.replace(n)
+                    && other != n
+                {
+                    return Err(format!("{app} is on workspaces {other} and {n}"));
+                }
             }
+        }
+        for app in &file.float {
+            rules.entry(app.clone()).or_default().float = true;
+        }
+        for app in &file.sticky {
+            let rule = rules.entry(app.clone()).or_default();
+            if let Some(n) = rule.workspace {
+                return Err(format!("{app} is sticky, so it cannot live on workspace {n}"));
+            }
+            if rule.float {
+                return Err(format!("{app} is sticky, which already floats"));
+            }
+            rule.sticky = true;
         }
         let secondary = file.display.map(|d| d.secondary);
         if secondary.iter().flatten().any(|n| !range.contains(n)) {
@@ -174,7 +204,7 @@ impl Config {
         self.binds
             .retain(|_, c| !matches!(c, Command::Workspace(n) | Command::Send(n) if *n > count));
         self.binds.extend(binds);
-        self.rules.extend(file.rule);
+        self.rules.extend(rules);
         if let Some(secondary) = secondary {
             self.secondary = secondary;
         }
@@ -182,7 +212,7 @@ impl Config {
     }
 
     pub fn rule_for(&self, bundle_id: &str) -> Option<&Rule> {
-        self.rules.iter().find(|r| r.app == bundle_id)
+        self.rules.get(bundle_id)
     }
 }
 
@@ -381,18 +411,35 @@ mod tests {
     }
 
     #[test]
+    fn an_app_can_float_on_a_workspace() {
+        let mut config = Config::defaults();
+        config
+            .apply("float = [\"x\"]\n[workspace]\n6 = [\"x\", \"y\"]")
+            .unwrap();
+        let rule = config.rule_for("x").unwrap();
+        assert!(rule.float && !rule.sticky);
+        assert_eq!(rule.workspace, Some(6));
+        assert_eq!(config.rule_for("y").unwrap().workspace, Some(6));
+    }
+
+    #[test]
     fn rejects_bad_input_without_changes() {
         let mut config = Config::defaults();
         let bad = [
             "[bind]\n\"alt-hyper\" = \"float\"",
             "[bind]\n\"alt-h\" = \"focus sideways\"",
             "[bind]\n\"alt-h\" = \"workspace 10\"",
-            "[[rule]]\napp = \"x\"\nworkspace = 0",
+            "[workspace]\n0 = [\"x\"]",
+            "[workspace]\nx = [\"x\"]",
+            "[workspace]\nfloat = [\"x\"]",
+            "[workspace]\n1 = [\"x\"]\n2 = [\"x\"]",
+            "sticky = [\"x\"]\n[workspace]\n1 = [\"x\"]",
+            "sticky = [\"x\"]\nfloat = [\"x\"]",
             "[display]\nsecondary = [10]",
             "workspaces = 0",
             "gaps = -1",
             "workspaces = 7\n[bind]\n\"alt-h\" = \"send 8\"",
-            "workspaces = 7\n[[rule]]\napp = \"x\"\nworkspace = 8",
+            "workspaces = 7\n[workspace]\n8 = [\"x\"]",
             "bogus = 1",
             "gaps = 9\n[bind]\n\"alt-h\" = \"nope\"",
         ];
