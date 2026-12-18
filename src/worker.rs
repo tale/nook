@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,6 +127,21 @@ impl Corner {
 
 static WORKERS: LazyLock<Mutex<HashMap<i32, Sender<Job>>>> = LazyLock::new(Default::default);
 
+// Each parked window and where `Show` puts it back, outside the workers so a
+// crash on any thread can still reach them.
+static PARKED: LazyLock<Mutex<HashMap<u32, (Element, Rect)>>> = LazyLock::new(Default::default);
+
+fn parked() -> MutexGuard<'static, HashMap<u32, (Element, Rect)>> {
+    PARKED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Puts every parked window back, for a crash to call.
+pub fn show_parked() {
+    for (element, restore) in parked().values() {
+        element.set_frame(*restore, None);
+    }
+}
+
 pub fn spawn(pid: i32) {
     let Some(app) = Element::application(pid) else {
         warn!(pid, "cannot create AX element");
@@ -242,6 +257,10 @@ impl Worker {
             self.run_due();
         }
 
+        let mut parked = parked();
+        for wid in self.windows.keys() {
+            parked.remove(wid);
+        }
         debug!(pid = self.pid, "worker stopped");
     }
 
@@ -451,6 +470,7 @@ impl Worker {
 
     fn forget(&mut self, wid: u32) {
         if self.windows.remove(&wid).is_some() {
+            parked().remove(&wid);
             self.placed.remove(&wid);
             self.landed.remove(&wid);
             self.fullscreen.remove(&wid);
@@ -531,6 +551,7 @@ impl Worker {
         // macOS moved the window itself, so the next placement must be
         // written even if it matches the last one.
         self.placed.remove(&wid);
+        parked().remove(&wid);
         emit(Event::WindowFullscreen { wid, is_fullscreen });
     }
 
@@ -561,6 +582,9 @@ impl Worker {
         if let Some(Placed::Parked { restore, corner }) = self.placed.get(&wid).copied() {
             let restore = map(restore);
             self.placed.insert(wid, Placed::Parked { restore, corner });
+            if let Some(entry) = parked().get_mut(&wid) {
+                entry.1 = restore;
+            }
             return;
         }
 
@@ -649,8 +673,14 @@ impl Worker {
         }
 
         self.placed.insert(wid, next);
-        if matches!(next, Placed::Frame(_)) {
-            self.landed.insert(wid, landed.unwrap_or(target));
+        match next {
+            Placed::Parked { restore, .. } => {
+                parked().insert(wid, (element.clone(), restore));
+            }
+            Placed::Frame(_) => {
+                parked().remove(&wid);
+                self.landed.insert(wid, landed.unwrap_or(target));
+            }
         }
     }
 }

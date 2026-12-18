@@ -79,6 +79,13 @@ fn run() -> Result<(), String> {
         runloop::ask_for_permission(mtm);
     }
 
+    // A panic aborts, which would leave parked windows off screen until nook
+    // starts again.
+    std::panic::set_hook(Box::new(|info| {
+        error!("{info}");
+        worker::show_parked();
+    }));
+
     // Until here a signal just ends nook. From here it quits cleanly, which
     // must be set up before any other thread starts.
     let (tx, rx) = std::sync::mpsc::channel();

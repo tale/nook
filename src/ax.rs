@@ -134,7 +134,7 @@ impl Drop for Owned {
 pub struct Element(Owned);
 
 // CF objects are reference counted atomically, and the element is only
-// messaged from its app's worker.
+// messaged from its app's worker, or by a crash putting windows back.
 unsafe impl Send for Element {}
 
 impl Element {
