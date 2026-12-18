@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -137,8 +137,21 @@ fn parked() -> MutexGuard<'static, HashMap<u32, (Element, Rect)>> {
 
 /// Puts every parked window back, for a crash to call.
 pub fn show_parked() {
-    for (element, restore) in parked().values() {
-        element.set_frame(*restore, None);
+    // The crashing thread may hold the lock, so this gives up rather than
+    // hang.
+    for _ in 0..50 {
+        let parked = match PARKED.try_lock() {
+            Ok(parked) => parked,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        for (element, restore) in parked.values() {
+            element.set_frame(*restore, None);
+        }
+        return;
     }
 }
 

@@ -85,6 +85,7 @@ fn run() -> Result<(), String> {
         error!("{info}");
         worker::show_parked();
     }));
+    show_parked_on_crash();
 
     // Until here a signal just ends nook. From here it quits cleanly, which
     // must be set up before any other thread starts.
@@ -143,6 +144,33 @@ fn is_trusted_in_fresh_process() -> bool {
 /// Turns SIGINT and SIGTERM into a quit command, so shutdown can put parked
 /// windows back. The signals are blocked before any other thread starts, so
 /// every thread inherits the mask and only the waiter receives them.
+// A crash in macOS code or a bad pointer is a signal, not a panic. Once the
+// windows are back, the signal goes again with its default action, so nook
+// still dies and macOS still writes the crash report.
+fn show_parked_on_crash() {
+    extern "C" fn on_crash(signal: libc::c_int) {
+        // Putting windows back is not safe in a signal handler and could
+        // hang, so this ends it anyway. A hung app takes a second per window.
+        unsafe { libc::alarm(5) };
+        worker::show_parked();
+        unsafe { libc::raise(signal) };
+    }
+
+    for signal in [
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGTRAP,
+        libc::SIGFPE,
+        libc::SIGABRT,
+    ] {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_crash as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESETHAND;
+        unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) };
+    }
+}
+
 fn quit_on_signal() {
     let mut signals: libc::sigset_t = 0;
     unsafe {
