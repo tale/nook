@@ -116,7 +116,8 @@ struct Owned(CFTypeRef);
 
 impl Owned {
     fn create(raw: CFTypeRef) -> Option<Owned> {
-        (!raw.is_null()).then_some(Owned(raw))
+        // Not `then_some`, which would build and drop an `Owned` of null.
+        (!raw.is_null()).then(|| Owned(raw))
     }
 
     fn type_is(&self, type_id: usize) -> bool {
