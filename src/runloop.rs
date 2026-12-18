@@ -13,8 +13,7 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
@@ -42,7 +41,7 @@ use tracing::{error, info, warn};
 
 use crate::ax::Element;
 use crate::bsp::Rect;
-use crate::config::{Command, Hotkey, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
+use crate::config::{self, Command, Hotkey, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
 use crate::event::{Display, Event, emit};
 
 const KEY_TAB: u16 = 0x30;
@@ -54,6 +53,10 @@ static BINDS: LazyLock<RwLock<HashMap<Hotkey, Command>>> = LazyLock::new(Default
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
 
 const ACCESSIBILITY_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+const WARNING_SYMBOL: &str = "exclamationmark.triangle";
+
+// Desktop & Dock, which holds Mission Control's and Stage Manager's settings.
+const DESKTOP_SETTINGS: &str = "x-apple.systempreferences:com.apple.Desktop-Settings.extension";
 
 const MENU_BAR_DELAY: Duration = Duration::from_secs(1);
 
@@ -111,7 +114,7 @@ define_class!(
     unsafe impl NSMenuDelegate for Delegate {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
-            show_problems(self.mtm(), menu);
+            show_problems(self.mtm(), menu, self);
 
             let state = if is_login_item() {
                 NSControlStateValueOn
@@ -135,7 +138,18 @@ define_class!(
 
         #[unsafe(method(openAccessibilitySettings:))]
         fn open_accessibility_settings(&self, _sender: Option<&AnyObject>) {
-            open_accessibility_settings();
+            open(&[ACCESSIBILITY_SETTINGS]);
+        }
+
+        #[unsafe(method(openDesktopSettings:))]
+        fn open_desktop_settings(&self, _sender: Option<&AnyObject>) {
+            open(&[DESKTOP_SETTINGS]);
+        }
+
+        // In the default text editor, as any app could claim .toml files.
+        #[unsafe(method(openConfig:))]
+        fn open_config(&self, _sender: Option<&AnyObject>) {
+            open(&["-t".as_ref(), config::path().as_os_str()]);
         }
     }
 );
@@ -152,7 +166,7 @@ pub fn ask_for_permission(mtm: MainThreadMarker) -> ! {
 
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
-        let symbol = NSString::from_str("exclamationmark.triangle");
+        let symbol = NSString::from_str(WARNING_SYMBOL);
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol, None);
         button.setImage(image.as_deref());
     }
@@ -176,14 +190,14 @@ pub fn ask_for_permission(mtm: MainThreadMarker) -> ! {
     DELEGATE.with(|cell| cell.set(delegate).ok());
 
     // macOS shows its own prompt only sometimes.
-    open_accessibility_settings();
+    open(&[ACCESSIBILITY_SETTINGS]);
     app.run();
     std::process::exit(0)
 }
 
-fn open_accessibility_settings() {
-    if let Err(e) = std::process::Command::new("open").arg(ACCESSIBILITY_SETTINGS).status() {
-        warn!("cannot open System Settings: {e}");
+fn open<S: AsRef<std::ffi::OsStr>>(args: &[S]) {
+    if let Err(e) = std::process::Command::new("open").args(args).status() {
+        warn!("cannot run open: {e}");
     }
 }
 
@@ -291,17 +305,18 @@ pub fn set_config_error(error: Option<String>) {
     on_main(update_icon);
 }
 
-// Things nook cannot fix itself, for the menu to name.
-fn problems(mtm: MainThreadMarker) -> Vec<String> {
+// Things nook cannot fix itself, each with what opens where to fix it.
+fn problems(mtm: MainThreadMarker) -> Vec<(String, Sel)> {
     let mut problems = Vec::new();
     if let Some(error) = CONFIG_ERROR.lock().unwrap().as_ref() {
-        problems.push(format!("Config not loaded: {error}"));
+        problems.push((format!("Config error: {error}"), sel!(openConfig:)));
     }
     if NSScreen::screens(mtm).count() > 1 && is_setting_on(SPANS_DISPLAYS) {
-        problems.push("Turn on \u{201c}Displays have separate Spaces\u{201d}, then log out".into());
+        let text = "Turn on \u{201c}Displays have separate Spaces\u{201d}, then log out";
+        problems.push((text.into(), sel!(openDesktopSettings:)));
     }
     if is_setting_on(STAGE_MANAGER) {
-        problems.push("Turn off Stage Manager".into());
+        problems.push(("Turn off Stage Manager".into(), sel!(openDesktopSettings:)));
     }
     problems
 }
@@ -311,7 +326,7 @@ fn is_setting_on((domain, key): (&str, &str)) -> bool {
     defaults.is_some_and(|defaults| defaults.boolForKey(&NSString::from_str(key)))
 }
 
-fn show_problems(mtm: MainThreadMarker, menu: &NSMenu) {
+fn show_problems(mtm: MainThreadMarker, menu: &NSMenu, delegate: &Delegate) {
     for item in menu.itemArray() {
         if item.tag() == PROBLEM_TAG {
             menu.removeItem(&item);
@@ -322,9 +337,11 @@ fn show_problems(mtm: MainThreadMarker, menu: &NSMenu) {
     if problems.is_empty() {
         return;
     }
-    for (index, problem) in problems.iter().enumerate() {
-        let item = menu_item(mtm, problem, None, None);
-        item.setEnabled(false);
+    let warning =
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(WARNING_SYMBOL), None);
+    for (index, (problem, action)) in problems.iter().enumerate() {
+        let item = menu_item(mtm, problem, Some(*action), Some(delegate));
+        item.setImage(warning.as_deref());
         item.setTag(PROBLEM_TAG);
         menu.insertItem_atIndex(&item, index.cast_signed());
     }
@@ -339,7 +356,7 @@ fn update_icon(mtm: MainThreadMarker) {
     let symbol = if IS_SECURE_INPUT.load(Ordering::Relaxed) {
         Some("lock.fill")
     } else if !problems(mtm).is_empty() {
-        Some("exclamationmark.triangle")
+        Some(WARNING_SYMBOL)
     } else {
         None
     };
@@ -481,7 +498,7 @@ fn add_status_item(mtm: MainThreadMarker, delegate: &Delegate) {
 fn menu_item(
     mtm: MainThreadMarker,
     title: &str,
-    action: Option<objc2::runtime::Sel>,
+    action: Option<Sel>,
     target: Option<&Delegate>,
 ) -> Retained<NSMenuItem> {
     let item = unsafe {

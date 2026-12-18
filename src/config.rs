@@ -100,17 +100,13 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         let mut config = Config::defaults();
         let path = path();
-        // Short enough for the menu.
-        let shown = std::env::var_os("HOME")
-            .and_then(|home| path.strip_prefix(home).ok())
-            .map_or_else(|| path.display().to_string(), |rest| format!("~/{}", rest.display()));
 
         match std::fs::read_to_string(&path) {
-            Ok(text) => config.apply(&text).map_err(|e| format!("{shown}: {e}"))?,
+            Ok(text) => config.apply(&text)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::info!("no config at {shown}, using defaults");
+                tracing::info!("no config at {}, using defaults", path.display());
             }
-            Err(e) => return Err(format!("{shown}: {e}")),
+            Err(e) => return Err(format!("cannot read it: {e}")),
         }
         Ok(config)
     }
@@ -130,10 +126,17 @@ impl Config {
 
     /// Layers `text` over this config. Nothing changes if any of it is bad.
     fn apply(&mut self, text: &str) -> Result<(), String> {
-        // One line, for the menu, where toml's own message is a drawing.
-        let file: File = toml::from_str(text).map_err(|e| match e.span() {
-            Some(span) => format!("line {}: {}", text[..span.start].matches('\n').count() + 1, e.message()),
-            None => e.message().to_string(),
+        // Short, for the menu: toml's own message is a drawing, and an unknown
+        // field lists every known one.
+        let file: File = toml::from_str(text).map_err(|e| {
+            let message = e.message();
+            let message = message
+                .split_once(", expected one of")
+                .map_or(message, |(head, _)| head);
+            match e.span() {
+                Some(span) => format!("line {}: {message}", text[..span.start].matches('\n').count() + 1),
+                None => message.to_string(),
+            }
         })?;
 
         let count = file.workspaces.unwrap_or(self.workspaces);
@@ -230,7 +233,7 @@ pub fn watch() {
     }
 }
 
-fn path() -> PathBuf {
+pub fn path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").map_or_else(
         || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"),
         PathBuf::from,
@@ -407,6 +410,7 @@ mod tests {
             let error = Config::defaults().apply(text).unwrap_err();
             assert!(error.starts_with("line 2: "), "{error}");
             assert!(!error.contains('\n'), "{error}");
+            assert!(!error.contains("expected one of"), "{error}");
         }
     }
 
