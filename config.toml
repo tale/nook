@@ -1,5 +1,6 @@
 # Built-in config. ~/.config/nook/config.toml layers over it: its gaps,
-# hotkeys, and display list override these, and its rules are added.
+# workspace count, and display homes replace these, its hotkeys replace the
+# same keys here, and its rules are added.
 #
 # Hotkeys are modifiers (alt, shift, ctrl, cmd) and one key joined by `-`.
 # Keys use US layout names: a-z, 0-9, left/right/up/down, return, space, tab,
@@ -7,7 +8,8 @@
 # leftbracket, rightbracket, backslash, delete.
 #
 # Commands: focus/move/resize <left|right|up|down>, workspace <n>,
-# send <n>, float, fullscreen, balance, toggle-split,
+# send <n>, float (toggle), fullscreen (the tile fills the display, not
+# native full screen), balance (splits back to halves), toggle-split,
 # move-workspace-to-display, reload, quit.
 #
 # Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
@@ -25,14 +27,17 @@ workspaces = 9
 
 # Each display shows one workspace, and each workspace has a home display
 # that `workspace <n>` shows it on. Workspaces live on the main display, the
-# one with the menu bar, unless listed here:
+# one with the menu bar, unless listed here for the secondary display, the
+# leftmost of the others:
 #
 #   [display]
 #   secondary = [3, 6]
 #
+# A display nothing lives on borrows the last empty workspace.
+#
 # `move-workspace-to-display` moves the focused workspace's home to the next
-# display until nook restarts. A workspace whose display is unplugged shows on
-# the main one and goes back when the display returns.
+# display until nook restarts or reloads. A workspace whose display is
+# unplugged shows on the main one and goes back when the display returns.
 
 [bind]
 "alt-h" = "focus left"

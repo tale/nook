@@ -40,16 +40,23 @@ impl Rect {
         w * h
     }
 
+    /// Within a couple of pixels, since apps round frames.
+    pub fn has_size_of(self, other: Rect) -> bool {
+        (self.w - other.w).abs() <= EDGE_TOLERANCE && (self.h - other.h).abs() <= EDGE_TOLERANCE
+    }
+
     pub fn center(self) -> (f64, f64) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
 
+    // Edges, not sizes, so neighbors meet and nothing spills past the area.
     fn round(self) -> Rect {
+        let (x, y) = (self.x.round(), self.y.round());
         Rect {
-            x: self.x.round(),
-            y: self.y.round(),
-            w: self.w.round(),
-            h: self.h.round(),
+            x,
+            y,
+            w: self.max_x().round() - x,
+            h: self.max_y().round() - y,
         }
     }
 }
@@ -73,10 +80,11 @@ pub enum Axis {
 const MIN_RATIO: f64 = 0.1;
 const MAX_RATIO: f64 = 0.9;
 
-// Rounded layout rects can leave adjacent edges a pixel apart.
+// Apps round the frames nook gives them.
 const EDGE_TOLERANCE: f64 = 2.0;
 
 // Where a dragged window's edges ended up, for each edge that moved.
+#[derive(Clone, Copy)]
 struct Edges {
     left: Option<f64>,
     right: Option<f64>,
@@ -178,28 +186,33 @@ impl Tree {
         }
     }
 
-    /// Applies a mouse drag that left `wid` at `frame`. A resize moves the
-    /// nearest divider on each side that changed, and a move swaps it with
-    /// the window under `point`. Which it was comes from the window, since one
-    /// with a minimum size never matches its tile.
-    pub fn drag(&mut self, wid: u32, frame: Rect, is_resize: bool, point: (f64, f64), area: Rect, gap: f64) {
+    /// Applies a mouse drag that took `wid` from `landed`, where it last
+    /// settled, to `frame`. A resize moves the nearest divider on each side
+    /// that changed, as far as that edge moved, and a move swaps it with the
+    /// window under `point`. Edges are measured from `landed`, not the tile,
+    /// since a window with a minimum size never matches its tile.
+    pub fn drag(&mut self, wid: u32, frame: Rect, landed: Rect, point: (f64, f64), area: Rect, gap: f64) {
         let rects = self.layout(area, gap);
-        let Some(&(_, old)) = rects.iter().find(|&&(w, _)| w == wid) else {
+        let Some(&(_, tile)) = rects.iter().find(|&&(w, _)| w == wid) else {
             return;
         };
         let Some(root) = &mut self.root else {
             return;
         };
 
-        if is_resize {
-            let changed = |new: f64, old: f64| ((new - old).abs() > EDGE_TOLERANCE).then_some(new);
-            let mut edges = Edges {
-                left: changed(frame.x, old.x),
-                right: changed(frame.max_x(), old.max_x()),
-                top: changed(frame.y, old.y),
-                bottom: changed(frame.max_y(), old.max_y()),
+        if !frame.has_size_of(landed) {
+            let moved =
+                |now: f64, then: f64, edge: f64| ((now - then).abs() > EDGE_TOLERANCE).then_some(edge + now - then);
+            let edges = Edges {
+                left: moved(frame.x, landed.x, tile.x),
+                right: moved(frame.max_x(), landed.max_x(), tile.max_x()),
+                top: moved(frame.y, landed.y, tile.y),
+                bottom: moved(frame.max_y(), landed.max_y(), tile.max_y()),
             };
-            root.fit(wid, area, gap, &mut edges);
+            // A divider's ratio is measured within its parent's rect, which
+            // the first pass may move when both opposite edges changed.
+            root.fit(wid, area, gap, &mut edges.clone());
+            root.fit(wid, area, gap, &mut edges.clone());
             return;
         }
 
@@ -601,7 +614,7 @@ mod tests {
             w: 300.0,
             ..rect_of(&tree, 1)
         };
-        tree.drag(1, dragged, true, (0.0, 0.0), AREA, 0.0);
+        tree.drag(1, dragged, rect_of(&tree, 1), (0.0, 0.0), AREA, 0.0);
         assert_eq!(rect_of(&tree, 1).w, 300.0);
         assert_eq!(rect_of(&tree, 2).x, 300.0);
 
@@ -611,8 +624,29 @@ mod tests {
             x: 500.0,
             ..rect_of(&tree, 1)
         };
-        tree.drag(1, moved, false, (target.x + 10.0, target.y + 10.0), AREA, 0.0);
+        let landed = rect_of(&tree, 1);
+        tree.drag(1, moved, landed, (target.x + 10.0, target.y + 10.0), AREA, 0.0);
         assert_eq!(rect_of(&tree, 1), target);
+    }
+
+    #[test]
+    fn drag_fits_both_edges_of_a_nested_window() {
+        let wide = Rect { w: 2000.0, ..AREA };
+        let mut tree = Tree::default();
+        tree.insert(1, None, wide);
+        tree.insert(2, Some(1), wide);
+        tree.insert(3, Some(2), wide);
+        let rect = |tree: &Tree| tree.layout(wide, 0.0).into_iter().find(|&(w, _)| w == 2).unwrap().1;
+
+        // 2 sits at 1000..1500 between 1 and 3. Both of its dividers move.
+        let landed = rect(&tree);
+        let frame = Rect {
+            x: 500.0,
+            w: 1300.0,
+            ..landed
+        };
+        tree.drag(2, frame, landed, (0.0, 0.0), wide, 0.0);
+        assert_eq!(rect(&tree), frame);
     }
 
     #[test]

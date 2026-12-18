@@ -72,7 +72,7 @@ fn service() -> String {
     format!("{}/{LABEL}", domain())
 }
 
-fn home() -> Result<PathBuf, String> {
+pub fn home() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is not set".to_string())

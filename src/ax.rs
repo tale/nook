@@ -231,12 +231,12 @@ impl Element {
             width: 0.0,
             height: 0.0,
         };
-        let ok = unsafe {
+        let is_read = unsafe {
             AXValueGetValue(position.0, AX_VALUE_CGPOINT, (&raw mut point).cast())
                 && AXValueGetValue(size.0, AX_VALUE_CGSIZE, (&raw mut extent).cast())
         };
 
-        ok.then_some(Rect {
+        is_read.then_some(Rect {
             x: point.x,
             y: point.y,
             w: extent.width,
@@ -248,42 +248,44 @@ impl Element {
     /// trip and a resize makes the app redraw. macOS fits a size to the
     /// display the window is on, so a window that moves and resizes gets its
     /// size first, to fit where it lands, and again once it is there.
-    pub fn set_frame(&self, target: Rect, current: Option<Rect>) {
+    /// False if the app did not answer in time.
+    pub fn set_frame(&self, target: Rect, current: Option<Rect>) -> bool {
         let is_moving = current.is_none_or(|c| (c.x, c.y) != (target.x, target.y));
         let is_resizing = current.is_none_or(|c| (c.w, c.h) != (target.w, target.h));
 
-        if is_resizing {
-            self.set_size(target.w, target.h);
-        }
-        if is_moving {
-            self.set_position(target.x, target.y);
-        }
-        if is_resizing && is_moving {
-            self.set_size(target.w, target.h);
-        }
+        // Once a write times out, the rest would wait out the timeout too.
+        (!is_resizing || self.set_size(target.w, target.h))
+            && (!is_moving || self.set_position(target.x, target.y))
+            && (!(is_resizing && is_moving) || self.set_size(target.w, target.h))
     }
 
-    pub fn set_size(&self, w: f64, h: f64) {
+    /// False if the app did not answer in time.
+    pub fn set_size(&self, w: f64, h: f64) -> bool {
         let size = CGSize { width: w, height: h };
-        if let Some(value) = Owned::create(unsafe { AXValueCreate(AX_VALUE_CGSIZE, (&raw const size).cast()) }) {
-            unsafe { AXUIElementSetAttributeValue(self.raw(), ptr(&*attr("AXSize")), value.0) };
-        }
+        let Some(value) = Owned::create(unsafe { AXValueCreate(AX_VALUE_CGSIZE, (&raw const size).cast()) }) else {
+            return true;
+        };
+        unsafe { AXUIElementSetAttributeValue(self.raw(), ptr(&*attr("AXSize")), value.0) != AX_ERROR_CANNOT_COMPLETE }
     }
 
-    pub fn set_position(&self, x: f64, y: f64) {
+    /// False if the app did not answer in time.
+    pub fn set_position(&self, x: f64, y: f64) -> bool {
         let point = CGPoint { x, y };
-        if let Some(value) = Owned::create(unsafe { AXValueCreate(AX_VALUE_CGPOINT, (&raw const point).cast()) }) {
-            unsafe { AXUIElementSetAttributeValue(self.raw(), ptr(&*attr("AXPosition")), value.0) };
+        let Some(value) = Owned::create(unsafe { AXValueCreate(AX_VALUE_CGPOINT, (&raw const point).cast()) }) else {
+            return true;
+        };
+        unsafe {
+            AXUIElementSetAttributeValue(self.raw(), ptr(&*attr("AXPosition")), value.0) != AX_ERROR_CANNOT_COMPLETE
         }
     }
 
-    pub fn set_bool(&self, name: &'static str, value: bool) -> bool {
+    pub fn set_bool(&self, name: &'static str, value: bool) {
         let value = unsafe { if value { kCFBooleanTrue } else { kCFBooleanFalse } };
-        unsafe { AXUIElementSetAttributeValue(self.raw(), ptr(&*attr(name)), value) == AX_SUCCESS }
+        unsafe { AXUIElementSetAttributeValue(self.raw(), ptr(&*attr(name)), value) };
     }
 
-    pub fn perform(&self, action: &'static str) -> bool {
-        unsafe { AXUIElementPerformAction(self.raw(), ptr(&*attr(action))) == AX_SUCCESS }
+    pub fn perform(&self, action: &'static str) {
+        unsafe { AXUIElementPerformAction(self.raw(), ptr(&*attr(action))) };
     }
 }
 

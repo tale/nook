@@ -12,6 +12,8 @@ use crate::bsp::Dir;
 /// One per digit key.
 pub const MAX_WORKSPACES: u8 = 9;
 
+const MAX_GAPS: f64 = 100.0;
+
 const DEFAULT_CONFIG: &str = include_str!("../config.toml");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,9 +128,12 @@ impl Config {
         let mut binds = Vec::new();
         for (key, action) in &file.bind {
             let hotkey = parse_hotkey(key).ok_or_else(|| format!("bad hotkey `{key}`"))?;
-            let command = parse_command(action)
-                .filter(|c| !matches!(c, Command::Workspace(n) | Command::Send(n) if !range.contains(n)))
-                .ok_or_else(|| format!("bad command `{action}`"))?;
+            let command = parse_command(action).ok_or_else(|| format!("bad command `{action}`"))?;
+            if let Command::Workspace(n) | Command::Send(n) = command
+                && !range.contains(&n)
+            {
+                return Err(format!("`{action}`: workspace must be 1-{count}"));
+            }
             binds.push((hotkey, command));
         }
 
@@ -142,10 +147,17 @@ impl Config {
             return Err(format!("display: workspaces must be 1-{count}"));
         }
 
+        if file.gaps.is_some_and(|g| !(0.0..=MAX_GAPS).contains(&g)) {
+            return Err(format!("gaps must be 0-{MAX_GAPS}"));
+        }
+
         if let Some(gaps) = file.gaps {
-            self.gaps = gaps.max(0.0);
+            self.gaps = gaps;
         }
         self.workspaces = count;
+        // Built-in hotkeys for workspaces past the count go back to apps.
+        self.binds
+            .retain(|_, c| !matches!(c, Command::Workspace(n) | Command::Send(n) if *n > count));
         self.binds.extend(binds);
         self.rules.extend(file.rule);
         if let Some(secondary) = secondary {
@@ -215,10 +227,10 @@ fn parse_hotkey(text: &str) -> Option<Hotkey> {
     let mut mods = 0;
     for part in parts {
         mods |= match part {
-            "alt" | "opt" | "option" => MOD_ALT,
+            "alt" => MOD_ALT,
             "shift" => MOD_SHIFT,
-            "ctrl" | "control" => MOD_CTRL,
-            "cmd" | "command" => MOD_CMD,
+            "ctrl" => MOD_CTRL,
+            "cmd" => MOD_CMD,
             _ => return None,
         };
     }
@@ -324,6 +336,10 @@ mod tests {
 
         config.apply("gaps = 10").unwrap();
         assert_eq!(config.gaps, 10.0);
+
+        // alt-8 types a character again.
+        config.apply("workspaces = 7").unwrap();
+        assert_eq!(bind(&config, 0x1C, MOD_ALT), None);
     }
 
     #[test]
@@ -336,6 +352,7 @@ mod tests {
             "[[rule]]\napp = \"x\"\nworkspace = 0",
             "[display]\nsecondary = [10]",
             "workspaces = 0",
+            "gaps = -1",
             "workspaces = 7\n[bind]\n\"alt-h\" = \"send 8\"",
             "workspaces = 7\n[[rule]]\napp = \"x\"\nworkspace = 8",
             "bogus = 1",

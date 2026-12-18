@@ -18,10 +18,11 @@ mod state;
 mod worker;
 
 use std::io::IsTerminal;
+use std::os::unix::process::CommandExt;
 use std::time::Duration;
 
 use objc2::MainThreadMarker;
-use tracing::info;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{Command, Config};
@@ -52,6 +53,12 @@ fn run() -> Result<(), String> {
 
     let mtm = MainThreadMarker::new().ok_or("nook must start on the main thread")?;
 
+    // Two copies would fight over every window and hotkey. TMPDIR differs
+    // between launchd and a shell, so the lock lives under HOME.
+    let lock = std::fs::File::create(service::home()?.join("Library/Caches/nook.lock"))
+        .map_err(|e| format!("cannot create lock file: {e}"))?;
+    lock.try_lock().map_err(|_| "nook is already running")?;
+
     // At login the grant may not exist yet. Waiting instead of exiting keeps
     // launchd from relaunching nook into a fresh prompt every few seconds.
     if !ax::is_trusted(true) {
@@ -59,6 +66,10 @@ fn run() -> Result<(), String> {
         while !is_trusted_in_fresh_process() {
             std::thread::sleep(Duration::from_secs(1));
         }
+        // This process would still be refused. The lock closes on exec.
+        let exe = std::env::current_exe().map_err(|e| format!("cannot find nook: {e}"))?;
+        let e = std::process::Command::new(exe).exec();
+        return Err(format!("cannot restart nook: {e}"));
     }
 
     // Until here a signal just ends nook. From here it quits cleanly, which
@@ -67,7 +78,11 @@ fn run() -> Result<(), String> {
     event::init(tx);
     quit_on_signal();
 
-    let config = Config::load()?;
+    // Exiting would only have launchd restart nook into the same bad file.
+    let config = Config::load().unwrap_or_else(|e| {
+        error!("{e}, using the built-in config");
+        Config::defaults()
+    });
     runloop::set_binds(config.binds.clone());
 
     let state = State::new(config);

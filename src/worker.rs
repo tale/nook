@@ -266,6 +266,11 @@ impl Worker {
                     if self.windows.contains_key(&wid) {
                         emit(Event::WindowMinimized { wid, is_minimized });
                     }
+                    // Focus may have gone to the window before it was restored,
+                    // when state still ignored it.
+                    if !is_minimized {
+                        self.query_focus();
+                    }
                 }
                 Job::Moved { wid } => {
                     if self.is_mouse_down {
@@ -423,14 +428,22 @@ impl Worker {
             self.track(element, 0);
         }
 
-        // Closing a window also moves focus, and the two notifications come
-        // in either order. Reporting the close first lets state tell macOS
-        // picking a replacement from the user switching windows.
+        // Closing or minimizing a window also moves focus, and the two
+        // notifications come in either order. Reporting the close or minimize
+        // first lets state tell macOS picking a replacement from the user
+        // switching windows.
         if let Some(old) = self.focused.replace(wid)
             && old != wid
-            && self.windows.get(&old).is_some_and(Element::is_destroyed)
+            && let Some(element) = self.windows.get(&old)
         {
-            self.forget(old);
+            if element.is_destroyed() {
+                self.forget(old);
+            } else if element.bool("AXMinimized") == Some(true) {
+                emit(Event::WindowMinimized {
+                    wid: old,
+                    is_minimized: true,
+                });
+            }
         }
 
         emit(Event::Focused { wid });
@@ -462,26 +475,39 @@ impl Worker {
     // moved itself, without a mouse drag, are never reported.
     fn report_dragged(&mut self) {
         for wid in std::mem::take(&mut self.dragged) {
-            if !matches!(self.placed.get(&wid), Some(Placed::Frame(_))) {
-                continue;
-            }
-            let (Some(landed), Some(frame)) = (
-                self.landed.get(&wid).copied(),
-                self.windows.get(&wid).and_then(Element::frame),
-            ) else {
+            // A floating window was never placed, so any drag counts.
+            let landed = match self.placed.get(&wid) {
+                Some(Placed::Frame(_)) => self.landed.get(&wid).copied(),
+                Some(Placed::Parked { .. }) => continue,
+                None => None,
+            };
+            let Some(frame) = self.windows.get(&wid).and_then(Element::frame) else {
                 continue;
             };
 
             let differs = |now: f64, then: f64| (now - then).abs() > DRAG_TOLERANCE;
-            let is_resize = differs(frame.w, landed.w) || differs(frame.h, landed.h);
-            if !is_resize && !differs(frame.x, landed.x) && !differs(frame.y, landed.y) {
+            let is_moved = landed.is_none_or(|landed| {
+                [
+                    (frame.x, landed.x),
+                    (frame.y, landed.y),
+                    (frame.w, landed.w),
+                    (frame.h, landed.h),
+                ]
+                .into_iter()
+                .any(|(now, then)| differs(now, then))
+            });
+            if !is_moved {
                 continue;
             }
 
             // State answers with a placement, which must be written even if it
             // matches the last one.
             self.placed.remove(&wid);
-            emit(Event::WindowDragged { wid, frame, is_resize });
+            emit(Event::WindowDragged {
+                wid,
+                frame,
+                landed: landed.unwrap_or(frame),
+            });
         }
     }
 
@@ -605,7 +631,11 @@ impl Worker {
         }
 
         // Live, not cached: the user or macOS may have moved the window since.
-        element.set_frame(target, element.frame());
+        // An app that did not answer keeps its old placement, so the next
+        // one tries again.
+        if !element.set_frame(target, element.frame()) {
+            return;
+        }
         let mut landed = element.frame();
 
         // Right after a move between displays, the app may still fit the size

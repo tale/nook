@@ -59,12 +59,12 @@ pub enum Event {
     Focused {
         wid: u32,
     },
-    /// The user moved or resized a tiled window with the mouse, leaving it at
-    /// `frame`.
+    /// The user moved or resized a window with the mouse, from
+    /// `landed`, where nook last saw it settle, to `frame`.
     WindowDragged {
         wid: u32,
         frame: Rect,
-        is_resize: bool,
+        landed: Rect,
     },
     MouseDown,
     /// The cursor position is in AX coordinates.

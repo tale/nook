@@ -1,7 +1,7 @@
 //! Main thread: the hotkey event tap, app and Space notifications, display
 //! changes, and AX observer delivery, which only forward events. Also nook's
-//! own UI: the menu bar item, which shows the workspace number and the Secure
-//! Input lock, and the invisible anchor window.
+//! own UI: the menu bar item, which shows each display's workspace and the
+//! Secure Input lock, and the invisible anchor window.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -138,7 +138,7 @@ fn watch_secure_input() {
     }
 }
 
-fn update_button(update: impl Fn(&NSStatusBarButton) + 'static) {
+fn update_button(update: impl Fn(&NSStatusBarButton) + Send + 'static) {
     on_main(move |mtm| {
         STATUS_ITEM.with(|cell| {
             if let Some(button) = cell.get().and_then(|item| item.button(mtm)) {
@@ -149,7 +149,7 @@ fn update_button(update: impl Fn(&NSStatusBarButton) + 'static) {
 }
 
 // AppKit wants the main thread, so the work runs there.
-fn on_main(work: impl Fn(MainThreadMarker) + 'static) {
+fn on_main(work: impl Fn(MainThreadMarker) + Send + 'static) {
     let Some(main) = CFRunLoop::main() else {
         return;
     };
@@ -240,7 +240,7 @@ fn install_tap() {
         )
     };
     let Some(tap) = tap else {
-        error!("cannot create event tap; is Accessibility granted?");
+        error!("cannot create event tap, is Accessibility granted?");
         std::process::exit(1);
     };
 
