@@ -110,6 +110,9 @@ pub struct State {
     title: String,
     /// Off, nook manages no window and drops every event but a few.
     is_tiling: bool,
+    /// Each window's workspace and whether it floated, from when tiling went
+    /// off, so turning it on puts them back.
+    remembered: HashMap<u32, (usize, bool)>,
 }
 
 impl State {
@@ -128,6 +131,7 @@ impl State {
             switching_to: None,
             title: String::new(),
             is_tiling: true,
+            remembered: HashMap::new(),
         }
     }
 
@@ -313,6 +317,11 @@ impl State {
     }
 
     fn tiling_off(&mut self) {
+        self.remembered = self
+            .windows
+            .iter()
+            .map(|(&wid, w)| (wid, (w.workspace, w.is_floating)))
+            .collect();
         self.release();
         for &pid in self.apps.keys() {
             worker::stop(pid);
@@ -594,14 +603,17 @@ impl State {
         let parked = self.corner(screen).place(frame);
         let is_stranded = (frame.x - parked.x).abs() < STRANDED_MARGIN && (frame.y - parked.y).abs() < STRANDED_MARGIN;
         let rule = self.config.rule_for(&app.bundle_id);
-        let is_floating = is_dialog || rule.is_some_and(|r| r.float || r.sticky);
         let has_sticky_rule = rule.is_some_and(|r| r.sticky);
-        // Parked on another workspace, a stranded floating window would
-        // remember the corner as its home, so it ignores its rule.
-        let workspace = rule
-            .and_then(|r| r.workspace)
-            .filter(|_| !(is_stranded && is_floating))
-            .map_or(self.screens[screen].workspace, |n| usize::from(n) - 1);
+        let (workspace, is_floating) = self.remembered.remove(&wid).unwrap_or_else(|| {
+            let is_floating = is_dialog || rule.is_some_and(|r| r.float || r.sticky);
+            // Parked on another workspace, a stranded floating window would
+            // remember the corner as its home, so it ignores its rule.
+            let workspace = rule
+                .and_then(|r| r.workspace)
+                .filter(|_| !(is_stranded && is_floating))
+                .map_or(self.screens[screen].workspace, |n| usize::from(n) - 1);
+            (workspace, is_floating)
+        });
         let window = Window {
             pid,
             // Sticky windows are always on the active workspace.
@@ -968,6 +980,9 @@ impl State {
         }
         for wid in self.windows_where(|w| w.workspace > last) {
             self.update(wid, |w| w.workspace = last);
+        }
+        for (workspace, _) in self.remembered.values_mut() {
+            *workspace = (*workspace).min(last);
         }
 
         let before = self.home_displays();
@@ -1637,6 +1652,34 @@ mod tests {
         state.handle(Event::Command(Command::Send(2)));
         assert_eq!(places(&state)[&11], Place::Park);
         assert_eq!(state.workspaces[0].focused, Some(10));
+    }
+
+    #[test]
+    fn tiling_back_on_keeps_workspaces_and_floating() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 1, 11);
+        state.handle(Event::Focused { wid: 11 });
+        state.handle(Event::Command(Command::Float));
+        state.handle(Event::Command(Command::Send(3)));
+
+        state.handle(Event::Command(Command::ToggleTiling));
+        assert!(state.windows.is_empty());
+        state.handle(Event::Command(Command::ToggleTiling));
+
+        // Turning tiling on announces every app again.
+        state.apps.insert(
+            1,
+            App {
+                bundle_id: "one".into(),
+                is_hidden: false,
+            },
+        );
+        ready(&mut state, 1, 10);
+        ready(&mut state, 1, 11);
+        assert_eq!(state.windows[&11].workspace, 2);
+        assert!(state.windows[&11].is_floating);
+        assert_eq!(places(&state)[&11], Place::Park);
     }
 
     #[test]
