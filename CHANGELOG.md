@@ -20,8 +20,7 @@
 * follow Cmd-Tab right after a workspace switch ([765ecc7](https://github.com/tale/nook/commit/765ecc7770841fb6a73ed36b7913c644374b7966))
 * keep workspaces and floating when tiling turns back on ([650b265](https://github.com/tale/nook/commit/650b26568b150c177723af49ebd164726b44ea84))
 * make menu warnings short and open where to fix them ([a589b37](https://github.com/tale/nook/commit/a589b379e09699f136049801d01557bb973e3db5))
-* put parked windows back when nook crashes ([3494036](https://github.com/tale/nook/commit/349403657362cd6f42010da049c051e7af9bc2e0))
-* put parked windows back when nook crashes outside a panic ([d381c71](https://github.com/tale/nook/commit/d381c7193f384ae8325b2a3a3906c0a0bb9c553a))
+* put parked windows back when nook crashes ([3494036](https://github.com/tale/nook/commit/349403657362cd6f42010da049c051e7af9bc2e0), [d381c71](https://github.com/tale/nook/commit/d381c7193f384ae8325b2a3a3906c0a0bb9c553a))
 * run only resize again while its hotkey is held ([566901e](https://github.com/tale/nook/commit/566901e9fb1aae5a620bfe9990de185cdbfb1b7d))
 * stop releasing a null AX value, which crashed nook ([a67cde9](https://github.com/tale/nook/commit/a67cde98e52a605d26947262cda6e4b669e3f2a7))
 
