@@ -108,6 +108,8 @@ pub struct State {
     switching_to: Option<usize>,
     /// What the menu bar shows.
     title: String,
+    /// Off, nook manages no window and drops every event but a few.
+    is_tiling: bool,
 }
 
 impl State {
@@ -125,6 +127,7 @@ impl State {
             mouse_up: (0.0, 0.0),
             switching_to: None,
             title: String::new(),
+            is_tiling: true,
         }
     }
 
@@ -141,6 +144,10 @@ impl State {
 
     fn handle(&mut self, event: Event) {
         debug!(?event);
+        if !self.is_tiling {
+            self.handle_off(event);
+            return;
+        }
         let switching_to = self.switching_to;
 
         match event {
@@ -288,7 +295,59 @@ impl State {
     /// Each display's workspace, left to right as the displays sit, with the
     /// focused one in brackets. A focused workspace off in a full-screen Space
     /// stands in for the one its display shows.
+    // Turning tiling on starts from scratch, as at launch, so nothing needs
+    // tracking meanwhile but displays and the config.
+    fn handle_off(&mut self, event: Event) {
+        match event {
+            Event::Displays(displays) => self.on_display_report(displays),
+            Event::Command(Command::Reload) => self.reload(),
+            Event::Command(Command::ToggleTiling) => {
+                self.is_tiling = true;
+                self.apply_binds();
+                runloop::set_tiling(true);
+                runloop::announce_running_apps();
+                info!("tiling on");
+            }
+            _ => {}
+        }
+    }
+
+    fn tiling_off(&mut self) {
+        self.release();
+        for &pid in self.apps.keys() {
+            worker::stop(pid);
+        }
+        self.apps.clear();
+        self.windows.clear();
+        for workspace in &mut self.workspaces {
+            *workspace = Workspace::default();
+        }
+        self.frontmost = None;
+        self.last_focus = None;
+        self.switching_to = None;
+
+        self.is_tiling = false;
+        self.apply_binds();
+        runloop::set_tiling(false);
+        info!("tiling off");
+    }
+
+    // Off, only the hotkeys that turn tiling back on stay taken.
+    fn apply_binds(&self) {
+        let binds = self
+            .config
+            .binds
+            .iter()
+            .filter(|&(_, &command)| self.is_tiling || command == Command::ToggleTiling)
+            .map(|(&hotkey, &command)| (hotkey, command))
+            .collect();
+        runloop::set_binds(binds);
+    }
+
     fn title(&self) -> String {
+        if !self.is_tiling {
+            return "off".to_string();
+        }
         if self.screens.len() < 2 {
             return (self.active + 1).to_string();
         }
@@ -713,6 +772,7 @@ impl State {
                 }
             }
             Command::Reload => self.reload(),
+            Command::ToggleTiling => self.tiling_off(),
             // `run` stops before quit reaches here.
             Command::Quit => {}
         }
@@ -891,8 +951,8 @@ impl State {
     fn reload(&mut self) {
         match Config::load() {
             Ok(config) => {
-                runloop::set_binds(config.binds.clone());
                 self.set_config(config);
+                self.apply_binds();
                 info!("config reloaded");
             }
             Err(e) => warn!("config reload failed: {e}"),
@@ -1116,19 +1176,22 @@ impl State {
             .collect()
     }
 
-    /// Puts every parked window back, hidden and minimized ones included, so
-    /// quitting never strands one in the corner.
     fn shutdown(&self) {
+        self.release();
+        info!("bye");
+        std::process::exit(0);
+    }
+
+    /// Puts every parked window back, hidden and minimized ones included, so
+    /// none is stranded in the corner.
+    fn release(&self) {
         for (&wid, window) in &self.windows {
             worker::send(window.pid, Job::Show { wid });
         }
 
         if !flush(self.apps.keys().copied().collect(), SHUTDOWN_GRACE) {
-            warn!("some apps did not answer before exit");
+            warn!("some apps did not answer in time");
         }
-
-        info!("bye");
-        std::process::exit(0);
     }
 }
 

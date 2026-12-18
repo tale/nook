@@ -10,7 +10,8 @@
 # Commands: focus/move/resize <left|right|up|down>, workspace <n>,
 # send <n>, float (toggle), fullscreen (the tile fills the display, not
 # native full screen), balance (splits back to halves), toggle-split,
-# move-workspace-to-display, reload, quit.
+# move-workspace-to-display, reload, toggle-tiling (puts every window back
+# and leaves only toggle-tiling hotkeys working, or tiles again), quit.
 #
 # Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
 # float its windows, send them to a workspace, or make them sticky, floating

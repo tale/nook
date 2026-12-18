@@ -4,18 +4,32 @@ rust = "1.98.1"
 [tasks.dev]
 description = "Run a release build with debug logs"
 run = [
-  "launchctl bootout gui/$(id -u)/nook 2>/dev/null || true",
+  "pkill -TERM -f '[/]Applications/Nook.app' || true",
   "cargo run --release",
 ]
 env = { RUST_LOG = "nook=debug" }
 
-[tasks.install]
-description = "Sign the release build, install it to ~/.local/bin, and start it at login"
+[tasks.bundle]
+description = "Build Nook.app in target/release"
 run = [
-  "cargo build --release",
-  "codesign --force --identifier nook --sign 'nook local signing' target/release/nook",
-  "mkdir -p ~/.local/bin",
-  "cp target/release/nook ~/.local/bin/nook.new",
-  "mv ~/.local/bin/nook.new ~/.local/bin/nook",
-  "~/.local/bin/nook install",
+  "cargo build --release --locked",
+  "rm -rf target/release/Nook.app",
+  "mkdir -p target/release/Nook.app/Contents/MacOS",
+  "cp Info.plist target/release/Nook.app/Contents/",
+  "cp target/release/nook target/release/Nook.app/Contents/MacOS/",
+  "plutil -replace CFBundleShortVersionString -string $(target/release/nook --version | cut -d' ' -f2) target/release/Nook.app/Contents/Info.plist",
+  "plutil -replace CFBundleVersion -string $(target/release/nook --version | cut -d' ' -f2) target/release/Nook.app/Contents/Info.plist",
+]
+
+# The brackets keep pgrep and pkill from matching this task's own shell.
+[tasks.install]
+description = "Install Nook.app to /Applications and open it"
+depends = ["bundle"]
+run = [
+  "codesign --force --sign 'nook local signing' target/release/Nook.app",
+  "pkill -TERM -f '[/]Applications/Nook.app' || true",
+  "while pgrep -qf '[/]Applications/Nook.app'; do sleep 0.2; done",
+  "rm -rf /Applications/Nook.app",
+  "ditto target/release/Nook.app /Applications/Nook.app",
+  "open /Applications/Nook.app",
 ]

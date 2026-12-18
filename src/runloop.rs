@@ -1,7 +1,7 @@
 //! Main thread: the hotkey event tap, app and Space notifications, display
 //! changes, and AX observer delivery, which only forward events. Also nook's
 //! own UI: the menu bar item, which shows each display's workspace and the
-//! Secure Input lock, and the invisible anchor window.
+//! Secure Input lock and holds nook's menu, and the invisible anchor window.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -14,14 +14,17 @@ use std::time::Duration;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::ProtocolObject;
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSApplicationDidResignActiveNotification, NSBackingStoreType, NSCellImagePosition, NSImage, NSRunningApplication,
-    NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
-    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
-    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationDidChangeScreenParametersNotification, NSApplicationDidResignActiveNotification,
+    NSApplicationTerminateReply, NSBackingStoreType, NSCellImagePosition, NSControlStateValueOff,
+    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSRunningApplication, NSScreen, NSStatusBar,
+    NSStatusBarButton, NSStatusItem, NSVariableStatusItemLength, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification,
 };
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CFString, CGRect, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
@@ -31,9 +34,10 @@ use objc2_core_graphics::{
     kCGWindowLayer,
 };
 use objc2_foundation::{
-    NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSPoint, NSRect, NSSize,
-    NSString,
+    NSArray, NSBundle, NSDictionary, NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
 };
+use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use tracing::{error, info, warn};
 
 use crate::ax::Element;
@@ -45,6 +49,8 @@ static BINDS: LazyLock<RwLock<HashMap<Hotkey, Command>>> = LazyLock::new(Default
 
 // The tap, kept to re-enable it after macOS disables it for a slow callback.
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+
+const ACCESSIBILITY_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 const MENU_BAR_DELAY: Duration = Duration::from_secs(1);
 
@@ -60,25 +66,136 @@ thread_local! {
     // AppKit objects stay on the main thread.
     static STATUS_ITEM: OnceCell<Retained<NSStatusItem>> = const { OnceCell::new() };
     static ANCHOR: OnceCell<Retained<NSWindow>> = const { OnceCell::new() };
+    // AppKit holds its delegates weakly.
+    static DELEGATE: OnceCell<Retained<Delegate>> = const { OnceCell::new() };
+    static TILING_ITEM: OnceCell<Retained<NSMenuItem>> = const { OnceCell::new() };
+    static LOGIN_ITEM: OnceCell<Retained<NSMenuItem>> = const { OnceCell::new() };
 }
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements, and Delegate has no
+    // Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NookDelegate"]
+    struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl NSApplicationDelegate for Delegate {
+        // Quitting from the menu or at logout goes through nook's own quit,
+        // which puts parked windows back and then exits.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            emit(Event::Command(Command::Quit));
+            NSApplicationTerminateReply::TerminateLater
+        }
+    }
+
+    // The login item can also change in System Settings.
+    unsafe impl NSMenuDelegate for Delegate {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            let state = if is_login_item() {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            };
+            LOGIN_ITEM.with(|cell| cell.get().map(|item| item.setState(state)));
+        }
+    }
+
+    impl Delegate {
+        #[unsafe(method(toggleTiling:))]
+        fn toggle_tiling(&self, _sender: Option<&AnyObject>) {
+            emit(Event::Command(Command::ToggleTiling));
+        }
+
+        #[unsafe(method(toggleLoginItem:))]
+        fn toggle_login_item(&self, _sender: Option<&AnyObject>) {
+            set_login_item(!is_login_item());
+        }
+
+        #[unsafe(method(openAccessibilitySettings:))]
+        fn open_accessibility_settings(&self, _sender: Option<&AnyObject>) {
+            open_accessibility_settings();
+        }
+    }
+);
 
 pub fn set_binds(binds: HashMap<Hotkey, Command>) {
     *BINDS.write().unwrap() = binds;
 }
 
-pub fn run(mtm: MainThreadMarker) -> ! {
-    // An accessory app has no Dock icon and never takes focus, but can own a
-    // menu bar item.
+/// Shows only that nook needs the permission to control windows, until
+/// another thread restarts nook once it is granted.
+pub fn ask_for_permission(mtm: MainThreadMarker) -> ! {
+    let app = accessory_app(mtm);
+    let delegate = new_delegate(mtm);
+
+    let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    if let Some(button) = item.button(mtm) {
+        let symbol = NSString::from_str("exclamationmark.triangle");
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol, None);
+        button.setImage(image.as_deref());
+    }
+
+    let menu = NSMenu::new(mtm);
+    let reason = menu_item(mtm, "Nook needs the Accessibility permission", None, None);
+    reason.setEnabled(false);
+    menu.addItem(&reason);
+    menu.addItem(&menu_item(
+        mtm,
+        "Open Accessibility Settings…",
+        Some(sel!(openAccessibilitySettings:)),
+        Some(&delegate),
+    ));
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // Nothing is parked yet, so quitting needs no delegate.
+    menu.addItem(&menu_item(mtm, "Quit Nook", Some(sel!(terminate:)), None));
+    item.setMenu(Some(&menu));
+
+    STATUS_ITEM.with(|cell| cell.set(item).ok());
+    DELEGATE.with(|cell| cell.set(delegate).ok());
+
+    // macOS shows its own prompt only sometimes.
+    open_accessibility_settings();
+    app.run();
+    std::process::exit(0)
+}
+
+fn open_accessibility_settings() {
+    if let Err(e) = std::process::Command::new("open").arg(ACCESSIBILITY_SETTINGS).status() {
+        warn!("cannot open System Settings: {e}");
+    }
+}
+
+// An accessory app has no Dock icon and never takes focus, but can own a
+// menu bar item.
+fn accessory_app(mtm: MainThreadMarker) -> Retained<NSApplication> {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    add_status_item(mtm);
+    app
+}
+
+fn new_delegate(mtm: MainThreadMarker) -> Retained<Delegate> {
+    unsafe { msg_send![super(Delegate::alloc(mtm).set_ivars(())), init] }
+}
+
+pub fn run(mtm: MainThreadMarker) -> ! {
+    let app = accessory_app(mtm);
+    let delegate = new_delegate(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    add_status_item(mtm, &delegate);
+    DELEGATE.with(|cell| cell.set(delegate).ok());
+    add_login_item_once();
     add_anchor(mtm);
     std::thread::spawn(watch_secure_input);
 
     report_displays(mtm);
     install_tap();
     observe_apps();
-    announce_running_apps();
+    announce();
 
     unsafe { CGDisplayRegisterReconfigurationCallback(Some(on_display_change), ptr::null_mut()) };
 
@@ -108,6 +225,47 @@ pub fn focus_anchor() {
 /// Sets the menu bar title. Safe from any thread.
 pub fn set_title(title: String) {
     update_button(move |button| button.setTitle(&NSString::from_str(&title)));
+}
+
+/// Names what the tiling menu item does next. Safe from any thread.
+pub fn set_tiling(is_on: bool) {
+    on_main(move |_| {
+        let title = if is_on { "Disable Tiling" } else { "Enable Tiling" };
+        TILING_ITEM.with(|cell| cell.get().map(|item| item.setTitle(&NSString::from_str(title))));
+    });
+}
+
+fn is_login_item() -> bool {
+    let status = unsafe { SMAppService::mainAppService().status() };
+    status == SMAppServiceStatus::Enabled
+}
+
+fn set_login_item(is_on: bool) -> bool {
+    let service = unsafe { SMAppService::mainAppService() };
+    let result = if is_on {
+        unsafe { service.registerAndReturnError() }
+    } else {
+        unsafe { service.unregisterAndReturnError() }
+    };
+    if let Err(e) = &result {
+        warn!("cannot change the login item: {}", e.localizedDescription());
+    }
+    result.is_ok()
+}
+
+// Opening nook the first time is asking for it, so it adds itself. From then
+// on the menu or System Settings decides. Outside an app, as in development,
+// there is no login item to add.
+fn add_login_item_once() {
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return;
+    }
+
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str("didAddLoginItem");
+    if !defaults.boolForKey(&key) && set_login_item(true) {
+        defaults.setBool_forKey(true, &key);
+    }
 }
 
 // While any app holds Secure Input, the event tap gets no keys. Nothing works
@@ -212,13 +370,47 @@ fn set_stationary(window: &NSWindow, is_stationary: bool) {
     window.setCollectionBehavior(behavior);
 }
 
-fn add_status_item(mtm: MainThreadMarker) {
+fn add_status_item(mtm: MainThreadMarker, delegate: &Delegate) {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
         button.setTitle(&NSString::from_str("1"));
         button.setImagePosition(NSCellImagePosition::ImageLeft);
     }
+
+    let menu = NSMenu::new(mtm);
+    menu.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+    let tiling = menu_item(mtm, "Disable Tiling", Some(sel!(toggleTiling:)), Some(delegate));
+    let login = menu_item(mtm, "Start at Login", Some(sel!(toggleLoginItem:)), Some(delegate));
+    menu.addItem(&tiling);
+    menu.addItem(&login);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // To NSApp, through its delegate's quit.
+    menu.addItem(&menu_item(mtm, "Quit Nook", Some(sel!(terminate:)), None));
+    item.setMenu(Some(&menu));
+
+    TILING_ITEM.with(|cell| cell.set(tiling).ok());
+    LOGIN_ITEM.with(|cell| cell.set(login).ok());
     STATUS_ITEM.with(|cell| cell.set(item).ok());
+}
+
+fn menu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Option<objc2::runtime::Sel>,
+    target: Option<&Delegate>,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            action,
+            &NSString::new(),
+        )
+    };
+    if let Some(target) = target {
+        unsafe { item.setTarget(Some(target)) };
+    }
+    item
 }
 
 fn install_tap() {
@@ -402,7 +594,13 @@ fn running_app(note: &NSNotification) -> Option<Retained<NSRunningApplication>> 
     app.downcast::<NSRunningApplication>().ok()
 }
 
-fn announce_running_apps() {
+/// Reports every running app as if it had just launched, and the one in
+/// front. Safe from any thread.
+pub fn announce_running_apps() {
+    on_main(|_| announce());
+}
+
+fn announce() {
     let workspace = NSWorkspace::sharedWorkspace();
     for app in workspace.runningApplications() {
         if let Some(event) = launched(&app) {

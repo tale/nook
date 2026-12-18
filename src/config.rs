@@ -41,6 +41,8 @@ pub enum Command {
     Balance,
     ToggleSplit,
     Reload,
+    /// Puts every window back and stops managing them, or starts again.
+    ToggleTiling,
     Quit,
 }
 
@@ -199,6 +201,7 @@ fn parse_command(text: &str) -> Option<Command> {
         ("balance", None) => Command::Balance,
         ("toggle-split", None) => Command::ToggleSplit,
         ("reload", None) => Command::Reload,
+        ("toggle-tiling", None) => Command::ToggleTiling,
         ("quit", None) => Command::Quit,
         _ => return None,
     };
