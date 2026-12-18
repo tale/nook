@@ -248,9 +248,40 @@ impl State {
         if !self.screens.is_empty() {
             self.last_focus = Some((None, Instant::now()));
         }
+        let before = self.home_displays();
         self.assign_screens(displays);
+        self.relocate_floating(&before);
         for &pid in self.apps.keys() {
             worker::send(pid, Job::Repark);
+        }
+    }
+
+    fn home_displays(&self) -> Vec<Option<Display>> {
+        (0..self.workspaces.len())
+            .map(|ws| self.screens.get(self.home(ws)).map(|s| s.display))
+            .collect()
+    }
+
+    /// Floating windows go along when their workspace's home display changes,
+    /// keeping their spot relative to the display. Sticky ones stay where
+    /// they are, since they belong to no display.
+    fn relocate_floating(&self, before: &[Option<Display>]) {
+        let after = self.home_displays();
+        for (&wid, window) in &self.windows {
+            if !window.is_floating || window.is_sticky() || window.is_fullscreen || !window.is_visible() {
+                continue;
+            }
+            let (Some(from), Some(to)) = (before[window.workspace], after[window.workspace]) else {
+                continue;
+            };
+            if from.id != to.id {
+                let job = Job::Relocate {
+                    wid,
+                    from: from.visible,
+                    to: to.visible,
+                };
+                worker::send(window.pid, job);
+            }
         }
     }
 
@@ -879,11 +910,13 @@ impl State {
             self.update(wid, |w| w.workspace = last);
         }
 
+        let before = self.home_displays();
         self.config = config;
         // The config's display homes start over, as at launch.
         self.homes.clear();
         let displays = self.screens.iter().map(|s| s.display).collect();
         self.assign_screens(displays);
+        self.relocate_floating(&before);
     }
 
     fn count(&self) -> usize {

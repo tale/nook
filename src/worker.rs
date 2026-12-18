@@ -567,7 +567,10 @@ impl Worker {
         let Some(element) = self.windows.get(&wid) else {
             return;
         };
-        if let Some(frame) = element.frame() {
+        // macOS already moved windows off a display that went away.
+        if let Some(frame) = element.frame()
+            && !to.contains(frame.center())
+        {
             let moved = map(frame);
             element.set_position(moved.x, moved.y);
             self.placed.remove(&wid);
