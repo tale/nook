@@ -83,6 +83,8 @@ pub enum Event {
     SwitchReady {
         target: usize,
     },
+    /// The config file was saved, replaced, or removed.
+    ConfigChanged,
     Command(Command),
 }
 

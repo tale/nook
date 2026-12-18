@@ -10,8 +10,10 @@
 # Commands: focus/move/resize <left|right|up|down>, workspace <n>,
 # send <n>, float (toggle), fullscreen (the tile fills the display, not
 # native full screen), balance (splits back to halves), toggle-split,
-# move-workspace-to-display, reload, toggle-tiling (puts every window back
-# and leaves only toggle-tiling hotkeys working, or tiles again), quit.
+# move-workspace-to-display, toggle-tiling (puts every window back and
+# leaves only toggle-tiling hotkeys working, or tiles again), quit.
+#
+# nook reloads this file whenever it changes.
 #
 # Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
 # float its windows, send them to a workspace, or make them sticky, floating
@@ -37,8 +39,9 @@ workspaces = 9
 # A display nothing lives on borrows the last empty workspace.
 #
 # `move-workspace-to-display` moves the focused workspace's home to the next
-# display until nook restarts or reloads. A workspace whose display is
-# unplugged shows on the main one and goes back when the display returns.
+# display until nook restarts or this file changes. A workspace whose
+# display is unplugged shows on the main one and goes back when the display
+# returns.
 
 [bind]
 "alt-h" = "focus left"
@@ -81,5 +84,4 @@ workspaces = 9
 "alt-f" = "fullscreen"
 "alt-e" = "toggle-split"
 "alt-equal" = "balance"
-"alt-shift-r" = "reload"
 "alt-shift-q" = "quit"

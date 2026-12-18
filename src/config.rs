@@ -4,15 +4,21 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::bsp::Dir;
+use crate::event::{Event, emit};
 
 /// One per digit key.
 pub const MAX_WORKSPACES: u8 = 9;
 
 const MAX_GAPS: f64 = 100.0;
+
+// Polling follows a symlink and survives editors replacing the file, which a
+// kqueue watch on the file itself would not.
+const WATCH_POLL: Duration = Duration::from_secs(1);
 
 const DEFAULT_CONFIG: &str = include_str!("../config.toml");
 
@@ -40,7 +46,6 @@ pub enum Command {
     MoveWorkspaceToDisplay,
     Balance,
     ToggleSplit,
-    Reload,
     /// Puts every window back and stops managing them, or starts again.
     ToggleTiling,
     Quit,
@@ -181,6 +186,20 @@ impl Config {
     }
 }
 
+/// Reports each change to the file, including it appearing or going away.
+pub fn watch() {
+    let modified = || std::fs::metadata(path()).and_then(|m| m.modified()).ok();
+    let mut last = modified();
+    loop {
+        std::thread::sleep(WATCH_POLL);
+        let now = modified();
+        if now != last {
+            last = now;
+            emit(Event::ConfigChanged);
+        }
+    }
+}
+
 fn path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").map_or_else(
         || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"),
@@ -208,7 +227,6 @@ fn parse_command(text: &str) -> Option<Command> {
         ("move-workspace-to-display", None) => Command::MoveWorkspaceToDisplay,
         ("balance", None) => Command::Balance,
         ("toggle-split", None) => Command::ToggleSplit,
-        ("reload", None) => Command::Reload,
         ("toggle-tiling", None) => Command::ToggleTiling,
         ("quit", None) => Command::Quit,
         _ => return None,

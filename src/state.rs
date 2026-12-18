@@ -87,9 +87,9 @@ pub struct State {
     config: Config,
     /// The main display first, then left to right.
     screens: Vec<Screen>,
-    /// Display IDs of workspaces given a home at runtime, until a reload.
-    /// They outlive the display being unplugged, so its workspaces go back
-    /// when it returns.
+    /// Display IDs of workspaces given a home at runtime, until the config
+    /// changes. They outlive the display being unplugged, so its workspaces
+    /// go back when it returns.
     homes: HashMap<usize, u32>,
     apps: HashMap<i32, App>,
     windows: HashMap<u32, Window>,
@@ -228,6 +228,7 @@ impl State {
                     self.switching_to = None;
                 }
             }
+            Event::ConfigChanged => self.reload(),
             Event::Command(command) => self.on_command(command),
         }
 
@@ -308,7 +309,7 @@ impl State {
     fn handle_off(&mut self, event: Event) {
         match event {
             Event::Displays(displays) => self.on_display_report(displays),
-            Event::Command(Command::Reload) => self.reload(),
+            Event::ConfigChanged => self.reload(),
             Event::Command(Command::ToggleTiling) => {
                 self.is_tiling = true;
                 self.apply_binds();
@@ -787,7 +788,6 @@ impl State {
                     self.workspaces[self.active].tree.toggle_split(wid);
                 }
             }
-            Command::Reload => self.reload(),
             Command::ToggleTiling => self.tiling_off(),
             // `run` stops before quit reaches here.
             Command::Quit => {}

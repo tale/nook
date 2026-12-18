@@ -105,6 +105,10 @@ fn run() -> Result<(), String> {
         .name("state".into())
         .spawn(move || state.run(rx))
         .map_err(|e| format!("cannot start state thread: {e}"))?;
+    std::thread::Builder::new()
+        .name("config".into())
+        .spawn(config::watch)
+        .map_err(|e| format!("cannot start config thread: {e}"))?;
 
     runloop::run(mtm);
 }
