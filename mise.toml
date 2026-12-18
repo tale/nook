@@ -15,7 +15,7 @@ run = "scripts/bundle.sh"
 description = "Install Nook.app to /Applications and open it"
 depends = ["bundle"]
 run = [
-  "codesign --force --sign 'nook local signing' target/release/Nook.app",
+  "codesign --force --options runtime --keychain login.keychain-db --sign 'Developer ID Application' target/release/Nook.app",
   "pkill -TERM -f '[/]Applications/Nook.app' || true",
   "while pgrep -qf '[/]Applications/Nook.app'; do sleep 0.2; done",
   "rm -rf /Applications/Nook.app",
