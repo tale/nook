@@ -1,22 +1,40 @@
 name: Release
 
+# release-please keeps a release PR open from conventional commits. Merging it
+# tags the version and creates the release, which the build then fills in.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
-  release:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Update the release PR or release
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+        id: release
+
+  build:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
     runs-on: macos-26
     environment: release
     timeout-minutes: 45
     env:
-      ARTIFACT: nook-${{ github.ref_name }}-aarch64-macos.zip
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+      ARTIFACT: nook-${{ needs.release-please.outputs.tag_name }}-aarch64-macos.zip
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
 
       - name: Install mise
         uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
@@ -51,11 +69,10 @@ jobs:
       - name: Package
         run: ditto -c -k --keepParent target/release/Nook.app "$ARTIFACT"
 
-      - name: Publish
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          files: ${{ env.ARTIFACT }}
-          generate_release_notes: true
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "$ARTIFACT"
 
       - name: Mint a tap token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -72,6 +89,7 @@ jobs:
           formula-name: nook
           formula-path: Casks/nook.rb
           homebrew-tap: tale/homebrew-tap
-          download-url: https://github.com/tale/nook/releases/download/${{ github.ref_name }}/${{ env.ARTIFACT }}
+          tag-name: ${{ env.TAG }}
+          download-url: https://github.com/tale/nook/releases/download/${{ env.TAG }}/${{ env.ARTIFACT }}
         env:
           COMMITTER_TOKEN: ${{ steps.tap.outputs.token }}
