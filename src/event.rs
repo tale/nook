@@ -67,6 +67,8 @@ pub enum Event {
         landed: Rect,
     },
     MouseDown,
+    /// Cmd-Tab or Cmd-` was pressed, to pick an app or window by hand.
+    Switcher,
     /// The cursor position is in AX coordinates.
     MouseUp {
         x: f64,

@@ -205,7 +205,11 @@ impl State {
                 self.follow_space();
             }
             Event::WindowDragged { wid, frame, landed } => self.on_dragged(wid, frame, landed),
+            // Focus reports after these are the user's choice, not nook's own
+            // focus change settling.
+            Event::Switcher => self.last_focus = None,
             Event::MouseDown => {
+                self.last_focus = None;
                 for &pid in self.apps.keys() {
                     worker::send(pid, Job::MouseDown);
                 }
@@ -1450,6 +1454,22 @@ mod tests {
         state.handle(Event::Command(Command::Workspace(1)));
         state.handle(Event::SwitchReady { target: 0 });
         assert_eq!(places(&state)[&30], Place::Park);
+    }
+
+    #[test]
+    fn cmd_tab_right_after_a_switch_is_followed() {
+        let mut state = state();
+        ready(&mut state, 1, 10);
+        ready(&mut state, 2, 20);
+        state.handle(Event::Command(Command::Workspace(1)));
+        state.handle(Event::SwitchReady { target: 0 });
+        state.handle(Event::Command(Command::Workspace(2)));
+        state.handle(Event::SwitchReady { target: 1 });
+
+        state.handle(Event::Switcher);
+        state.handle(Event::AppActivated { pid: 1 });
+        state.handle(Event::Focused { wid: 10 });
+        assert_eq!(state.active, 0);
     }
 
     fn two_displays(secondary: Vec<u8>) -> State {

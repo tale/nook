@@ -45,6 +45,9 @@ use crate::bsp::Rect;
 use crate::config::{Command, Hotkey, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
 use crate::event::{Display, Event, emit};
 
+const KEY_TAB: u16 = 0x30;
+const KEY_GRAVE: u16 = 0x32;
+
 static BINDS: LazyLock<RwLock<HashMap<Hotkey, Command>>> = LazyLock::new(Default::default);
 
 // The tap, kept to re-enable it after macOS disables it for a slow callback.
@@ -490,6 +493,9 @@ unsafe extern "C-unwind" fn on_event(
     };
 
     let Some(&command) = BINDS.read().unwrap().get(&hotkey) else {
+        if hotkey.mods & MOD_CMD != 0 && matches!(keycode, KEY_TAB | KEY_GRAVE) {
+            emit(Event::Switcher);
+        }
         return event.as_ptr();
     };
 
