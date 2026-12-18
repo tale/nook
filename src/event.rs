@@ -8,7 +8,7 @@ use crate::bsp::Rect;
 use crate::config::Command;
 
 /// A display in AX coordinates.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
     /// Stays the same for a monitor across unplugging.
     pub id: u32,

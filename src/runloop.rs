@@ -105,9 +105,9 @@ pub fn focus_anchor() {
     }
 }
 
-/// Shows workspace `n` in the menu bar. Safe from any thread.
-pub fn show_workspace(n: usize) {
-    update_button(move |button| button.setTitle(&NSString::from_str(&n.to_string())));
+/// Sets the menu bar title. Safe from any thread.
+pub fn set_title(title: String) {
+    update_button(move |button| button.setTitle(&NSString::from_str(&title)));
 }
 
 // While any app holds Secure Input, the event tap gets no keys. Nothing works

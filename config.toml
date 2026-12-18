@@ -6,8 +6,8 @@
 # escape, minus, equal, comma, period, slash, semicolon, quote, grave,
 # leftbracket, rightbracket, backslash, delete.
 #
-# Commands: focus/move/resize <left|right|up|down>, workspace <1-9>,
-# send <1-9>, float, fullscreen, balance, toggle-split,
+# Commands: focus/move/resize <left|right|up|down>, workspace <n>,
+# send <n>, float, fullscreen, balance, toggle-split,
 # move-workspace-to-display, reload, quit.
 #
 # Rules match an app by bundle ID (`osascript -e 'id of app "Name"'`) and
@@ -19,6 +19,9 @@
 #   sticky = true
 
 gaps = 4
+
+# How many workspaces there are, up to 9. Hotkeys for the rest do nothing.
+workspaces = 9
 
 # Each display shows one workspace, and each workspace has a home display
 # that `workspace <n>` shows it on. Workspaces live on the main display, the

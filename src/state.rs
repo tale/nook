@@ -14,7 +14,7 @@ use objc2_core_graphics::{CGWindowListCreate, CGWindowListOption};
 use tracing::{debug, info, warn};
 
 use crate::bsp::{self, Dir, Rect, Tree};
-use crate::config::{Command, Config, WORKSPACE_COUNT};
+use crate::config::{Command, Config, MAX_WORKSPACES};
 use crate::event::{Display, Event, emit};
 use crate::runloop;
 use crate::worker::{self, Corner, Job};
@@ -105,6 +105,8 @@ pub struct State {
     /// Set until the incoming windows of a switch are placed. Nothing parks
     /// meanwhile.
     switching_to: Option<usize>,
+    /// What the menu bar shows.
+    title: String,
 }
 
 impl State {
@@ -115,12 +117,13 @@ impl State {
             homes: HashMap::new(),
             apps: HashMap::new(),
             windows: HashMap::new(),
-            workspaces: (0..WORKSPACE_COUNT).map(|_| Workspace::default()).collect(),
+            workspaces: (0..MAX_WORKSPACES).map(|_| Workspace::default()).collect(),
             active: 0,
             frontmost: None,
             last_focus: None,
             mouse_up: (0.0, 0.0),
             switching_to: None,
+            title: String::new(),
         }
     }
 
@@ -215,17 +218,7 @@ impl State {
                 // A click can close a window without focusing it first.
                 self.reconcile();
             }
-            Event::Displays(displays) => {
-                // macOS shuffles focus while it rearranges displays, but the
-                // first report is nook starting, which should follow focus.
-                if !self.screens.is_empty() {
-                    self.last_focus = Some((None, Instant::now()));
-                }
-                self.on_displays(displays);
-                for &pid in self.apps.keys() {
-                    worker::send(pid, Job::Repark);
-                }
-            }
+            Event::Displays(displays) => self.on_display_report(displays),
             Event::SwitchReady { target } => {
                 if self.switching_to == Some(target) {
                     self.switching_to = None;
@@ -244,6 +237,63 @@ impl State {
         {
             self.report_when_placed(target);
         }
+
+        let title = self.title();
+        if title != self.title {
+            runloop::set_title(title.clone());
+            self.title = title;
+        }
+    }
+
+    fn on_display_report(&mut self, displays: Vec<Display>) {
+        // macOS repeats a report many times while it rearranges displays.
+        let is_same = displays.len() == self.screens.len()
+            && displays.first().map(|d| d.id) == self.screens.first().map(|s| s.display.id)
+            && displays.iter().all(|d| self.screens.iter().any(|s| s.display == *d));
+        if is_same {
+            return;
+        }
+
+        // macOS shuffles focus while it rearranges displays, but the first
+        // report is nook starting, which should follow focus.
+        if !self.screens.is_empty() {
+            self.last_focus = Some((None, Instant::now()));
+        }
+        self.on_displays(displays);
+        for &pid in self.apps.keys() {
+            worker::send(pid, Job::Repark);
+        }
+    }
+
+    /// Each display's workspace, left to right as the displays sit, with the
+    /// focused one in brackets. A focused workspace off in a full-screen Space
+    /// stands in for the one its display shows.
+    fn title(&self) -> String {
+        if self.screens.len() < 2 {
+            return (self.active + 1).to_string();
+        }
+
+        let is_shown = self.screens.iter().any(|s| s.workspace == self.active);
+        let home = self.home(self.active);
+        let mut screens: Vec<(usize, &Screen)> = self.screens.iter().enumerate().collect();
+        screens.sort_by(|(_, a), (_, b)| a.display.bounds.x.total_cmp(&b.display.bounds.x));
+
+        let labels: Vec<String> = screens
+            .into_iter()
+            .map(|(index, screen)| {
+                let workspace = if !is_shown && index == home {
+                    self.active
+                } else {
+                    screen.workspace
+                };
+                if workspace == self.active {
+                    format!("[{}]", workspace + 1)
+                } else {
+                    (workspace + 1).to_string()
+                }
+            })
+            .collect();
+        labels.join("  ")
     }
 
     fn on_displays(&mut self, mut displays: Vec<Display>) {
@@ -268,7 +318,7 @@ impl State {
             let workspace = [keeps_active.then_some(self.active), previous]
                 .into_iter()
                 .flatten()
-                .find(|&ws| self.home(ws) == screen && !taken.contains(&ws))
+                .find(|&ws| ws < self.count() && self.home(ws) == screen && !taken.contains(&ws))
                 .unwrap_or_else(|| self.pick(screen, &taken));
             self.screens[screen].workspace = workspace;
             taken.push(workspace);
@@ -288,7 +338,7 @@ impl State {
     /// A workspace for `screen` to show: one that lives there, or else the
     /// last empty one, which then lives there.
     fn pick(&mut self, screen: usize, taken: &[usize]) -> usize {
-        let free: Vec<usize> = (0..self.workspaces.len()).filter(|ws| !taken.contains(ws)).collect();
+        let free: Vec<usize> = (0..self.count()).filter(|ws| !taken.contains(ws)).collect();
         if let Some(&ws) = free.iter().find(|&&ws| self.home(ws) == screen) {
             return ws;
         }
@@ -392,7 +442,6 @@ impl State {
             self.update(wid, |w| w.workspace = workspace);
         }
         self.active = workspace;
-        runloop::show_workspace(workspace + 1);
         info!("workspace {}", workspace + 1);
     }
 
@@ -690,7 +739,7 @@ impl State {
     }
 
     fn switch_to(&mut self, target: usize, should_focus: bool) {
-        if target == self.active || target >= self.workspaces.len() || self.screens.is_empty() {
+        if target == self.active || target >= self.count() || self.screens.is_empty() {
             return;
         }
 
@@ -747,7 +796,7 @@ impl State {
     }
 
     fn send_to(&mut self, target: usize) {
-        if target == self.active || target >= self.workspaces.len() {
+        if target == self.active || target >= self.count() {
             return;
         }
         let Some(wid) = self.workspaces[self.active].focused else {
@@ -766,14 +815,32 @@ impl State {
         match Config::load() {
             Ok(config) => {
                 runloop::set_binds(config.binds.clone());
-                self.config = config;
-                // Display homes may have changed.
-                let displays = self.screens.iter().map(|s| s.display).collect();
-                self.on_displays(displays);
+                self.set_config(config);
                 info!("config reloaded");
             }
             Err(e) => warn!("config reload failed: {e}"),
         }
+    }
+
+    /// Workspaces past a lower count go away, and their windows move to the
+    /// last one left.
+    fn set_config(&mut self, config: Config) {
+        let last = usize::from(config.workspaces) - 1;
+        if self.active > last {
+            self.switch_to(last, true);
+        }
+        for wid in self.windows_where(|w| w.workspace > last) {
+            self.update(wid, |w| w.workspace = last);
+        }
+
+        self.config = config;
+        // Display homes may have changed.
+        let displays = self.screens.iter().map(|s| s.display).collect();
+        self.on_displays(displays);
+    }
+
+    fn count(&self) -> usize {
+        usize::from(self.config.workspaces)
     }
 
     /// Applies `change` to a window and moves it between trees if that changed
@@ -1233,6 +1300,8 @@ mod tests {
     fn workspaces_show_on_their_home_display() {
         let mut state = two_displays(vec![3]);
         assert_eq!(shown(&state), [1, 3]);
+        // The side display sits left of main.
+        assert_eq!(state.title, "3  [1]");
 
         ready_at(&mut state, 1, 10, -500.0, 0.0);
         ready(&mut state, 1, 11);
@@ -1248,6 +1317,7 @@ mod tests {
         state.handle(Event::Command(Command::Workspace(3)));
         assert_eq!(shown(&state), [2, 3]);
         assert_eq!(state.active, 2);
+        assert_eq!(state.title, "[3]  2");
 
         // A display nothing lives on borrows the last empty workspace.
         assert_eq!(shown(&two_displays(Vec::new())), [1, 9]);
@@ -1267,6 +1337,20 @@ mod tests {
         assert_eq!(shown(&state), [1, 3]);
         assert_eq!(state.active, 2);
         assert_eq!(places(&state)[&10], Place::Tile(SIDE.inset(4.0)));
+    }
+
+    #[test]
+    fn fewer_workspaces_bring_their_windows_along() {
+        let mut state = state();
+        state.handle(Event::Command(Command::Workspace(9)));
+        ready(&mut state, 1, 10);
+
+        let mut config = Config::defaults();
+        config.workspaces = 7;
+        state.set_config(config);
+        assert_eq!(state.active, 6);
+        assert_eq!(state.windows[&10].workspace, 6);
+        assert_eq!(shown(&state), [7]);
     }
 
     #[test]

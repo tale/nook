@@ -1,6 +1,6 @@
-//! Config: gaps, hotkeys, app rules, and display homes. The built-in
-//! config.toml is the base. The user's file overrides gaps, hotkeys, and
-//! display homes, and adds rules.
+//! Config: gaps, workspaces, hotkeys, app rules, and display homes. The
+//! built-in config.toml is the base. The user's file overrides gaps, the
+//! workspace count, hotkeys, and display homes, and adds rules.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -9,7 +9,8 @@ use serde::Deserialize;
 
 use crate::bsp::Dir;
 
-pub const WORKSPACE_COUNT: u8 = 9;
+/// One per digit key.
+pub const MAX_WORKSPACES: u8 = 9;
 
 const DEFAULT_CONFIG: &str = include_str!("../config.toml");
 
@@ -57,6 +58,7 @@ pub struct Rule {
 #[derive(Debug)]
 pub struct Config {
     pub gaps: f64,
+    pub workspaces: u8,
     pub binds: HashMap<Hotkey, Command>,
     pub rules: Vec<Rule>,
     /// Workspaces whose home is the secondary display. The rest live on the
@@ -68,6 +70,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct File {
     gaps: Option<f64>,
+    workspaces: Option<u8>,
     #[serde(default)]
     bind: BTreeMap<String, String>,
     #[serde(default)]
@@ -100,6 +103,7 @@ impl Config {
     pub fn defaults() -> Config {
         let mut config = Config {
             gaps: 0.0,
+            workspaces: MAX_WORKSPACES,
             binds: HashMap::new(),
             rules: Vec::new(),
             secondary: Vec::new(),
@@ -113,26 +117,35 @@ impl Config {
     fn apply(&mut self, text: &str) -> Result<(), String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
 
+        let count = file.workspaces.unwrap_or(self.workspaces);
+        if !(1..=MAX_WORKSPACES).contains(&count) {
+            return Err(format!("workspaces must be 1-{MAX_WORKSPACES}"));
+        }
+        let range = 1..=count;
+
         let mut binds = Vec::new();
         for (key, action) in &file.bind {
             let hotkey = parse_hotkey(key).ok_or_else(|| format!("bad hotkey `{key}`"))?;
-            let command = parse_command(action).ok_or_else(|| format!("bad command `{action}`"))?;
+            let command = parse_command(action)
+                .filter(|c| !matches!(c, Command::Workspace(n) | Command::Send(n) if !range.contains(n)))
+                .ok_or_else(|| format!("bad command `{action}`"))?;
             binds.push((hotkey, command));
         }
 
         for rule in &file.rule {
-            if rule.workspace.is_some_and(|n| !(1..=WORKSPACE_COUNT).contains(&n)) {
-                return Err(format!("rule for {}: workspace must be 1-{WORKSPACE_COUNT}", rule.app));
+            if rule.workspace.is_some_and(|n| !range.contains(&n)) {
+                return Err(format!("rule for {}: workspace must be 1-{count}", rule.app));
             }
         }
         let secondary = file.display.map(|d| d.secondary);
-        if secondary.iter().flatten().any(|n| !(1..=WORKSPACE_COUNT).contains(n)) {
-            return Err(format!("display: workspaces must be 1-{WORKSPACE_COUNT}"));
+        if secondary.iter().flatten().any(|n| !range.contains(n)) {
+            return Err(format!("display: workspaces must be 1-{count}"));
         }
 
         if let Some(gaps) = file.gaps {
             self.gaps = gaps.max(0.0);
         }
+        self.workspaces = count;
         self.binds.extend(binds);
         self.rules.extend(file.rule);
         if let Some(secondary) = secondary {
@@ -191,7 +204,7 @@ fn parse_dir(text: &str) -> Option<Dir> {
 }
 
 fn parse_workspace(text: &str) -> Option<u8> {
-    text.parse().ok().filter(|n| (1..=WORKSPACE_COUNT).contains(n))
+    text.parse().ok().filter(|n| (1..=MAX_WORKSPACES).contains(n))
 }
 
 /// `alt-shift-h`: modifiers then one key, joined by `-`.
@@ -322,6 +335,9 @@ mod tests {
             "[bind]\n\"alt-h\" = \"workspace 10\"",
             "[[rule]]\napp = \"x\"\nworkspace = 0",
             "[display]\nsecondary = [10]",
+            "workspaces = 0",
+            "workspaces = 7\n[bind]\n\"alt-h\" = \"send 8\"",
+            "workspaces = 7\n[[rule]]\napp = \"x\"\nworkspace = 8",
             "bogus = 1",
             "gaps = 9\n[bind]\n\"alt-h\" = \"nope\"",
         ];
