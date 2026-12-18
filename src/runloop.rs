@@ -7,15 +7,15 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2::runtime::ProtocolObject;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationDidChangeScreenParametersNotification, NSApplicationDidResignActiveNotification,
@@ -57,8 +57,19 @@ const ACCESSIBILITY_SETTINGS: &str = "x-apple.systempreferences:com.apple.prefer
 
 const MENU_BAR_DELAY: Duration = Duration::from_secs(1);
 
-// macOS sends no notification when Secure Input turns on or off.
-const SECURE_INPUT_POLL: Duration = Duration::from_secs(1);
+// macOS sends no notification when Secure Input or the settings nook
+// checks change.
+const STATUS_POLL: Duration = Duration::from_secs(1);
+
+static IS_SECURE_INPUT: AtomicBool = AtomicBool::new(false);
+static CONFIG_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+// Marks the menu's problem items, which it rebuilds each time it opens.
+const PROBLEM_TAG: isize = 1;
+
+// Each is a defaults domain and key, set when on.
+const SPANS_DISPLAYS: (&str, &str) = ("com.apple.spaces", "spans-displays");
+const STAGE_MANAGER: (&str, &str) = ("com.apple.WindowManager", "GloballyEnabled");
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
@@ -95,10 +106,13 @@ define_class!(
         }
     }
 
-    // The login item can also change in System Settings.
+    // The login item and the settings nook checks can also change in System
+    // Settings.
     unsafe impl NSMenuDelegate for Delegate {
         #[unsafe(method(menuNeedsUpdate:))]
-        fn menu_needs_update(&self, _menu: &NSMenu) {
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            show_problems(self.mtm(), menu);
+
             let state = if is_login_item() {
                 NSControlStateValueOn
             } else {
@@ -193,7 +207,7 @@ pub fn run(mtm: MainThreadMarker) -> ! {
     DELEGATE.with(|cell| cell.set(delegate).ok());
     add_login_item_once();
     add_anchor(mtm);
-    std::thread::spawn(watch_secure_input);
+    std::thread::spawn(watch_status);
 
     report_displays(mtm);
     install_tap();
@@ -271,31 +285,99 @@ fn add_login_item_once() {
     }
 }
 
-// While any app holds Secure Input, the event tap gets no keys. Nothing works
-// around that, so the lock says why hotkeys stopped.
-fn watch_secure_input() {
-    let mut was_on = false;
-    loop {
-        std::thread::sleep(SECURE_INPUT_POLL);
+/// Shows why the config did not load, or clears it. Safe from any thread.
+pub fn set_config_error(error: Option<String>) {
+    *CONFIG_ERROR.lock().unwrap() = error;
+    on_main(update_icon);
+}
 
-        let is_on = unsafe { IsSecureEventInputEnabled() };
-        if is_on == was_on {
-            continue;
-        }
-        was_on = is_on;
+// Things nook cannot fix itself, for the menu to name.
+fn problems(mtm: MainThreadMarker) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(error) = CONFIG_ERROR.lock().unwrap().as_ref() {
+        problems.push(format!("Config not loaded: {error}"));
+    }
+    if NSScreen::screens(mtm).count() > 1 && is_setting_on(SPANS_DISPLAYS) {
+        problems.push("Turn on \u{201c}Displays have separate Spaces\u{201d}, then log out".into());
+    }
+    if is_setting_on(STAGE_MANAGER) {
+        problems.push("Turn off Stage Manager".into());
+    }
+    problems
+}
 
-        if is_on {
-            warn!("Secure Input is on, hotkeys are paused");
-        } else {
-            info!("Secure Input is off");
+fn is_setting_on((domain, key): (&str, &str)) -> bool {
+    let defaults = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&NSString::from_str(domain)));
+    defaults.is_some_and(|defaults| defaults.boolForKey(&NSString::from_str(key)))
+}
+
+fn show_problems(mtm: MainThreadMarker, menu: &NSMenu) {
+    for item in menu.itemArray() {
+        if item.tag() == PROBLEM_TAG {
+            menu.removeItem(&item);
         }
-        update_button(move |button| {
-            let lock = NSString::from_str("lock.fill");
-            let image = is_on
-                .then(|| NSImage::imageWithSystemSymbolName_accessibilityDescription(&lock, None))
-                .flatten();
+    }
+
+    let problems = problems(mtm);
+    if problems.is_empty() {
+        return;
+    }
+    for (index, problem) in problems.iter().enumerate() {
+        let item = menu_item(mtm, problem, None, None);
+        item.setEnabled(false);
+        item.setTag(PROBLEM_TAG);
+        menu.insertItem_atIndex(&item, index.cast_signed());
+    }
+    let separator = NSMenuItem::separatorItem(mtm);
+    separator.setTag(PROBLEM_TAG);
+    menu.insertItem_atIndex(&separator, problems.len().cast_signed());
+}
+
+// A lock while Secure Input keeps hotkeys from nook, or else a warning while
+// the menu has problems to show.
+fn update_icon(mtm: MainThreadMarker) {
+    let symbol = if IS_SECURE_INPUT.load(Ordering::Relaxed) {
+        Some("lock.fill")
+    } else if !problems(mtm).is_empty() {
+        Some("exclamationmark.triangle")
+    } else {
+        None
+    };
+    let image = symbol.and_then(|symbol| {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), None)
+    });
+
+    STATUS_ITEM.with(|cell| {
+        if let Some(button) = cell.get().and_then(|item| item.button(mtm)) {
             button.setImage(image.as_deref());
-        });
+        }
+    });
+}
+
+// While any app holds Secure Input, the event tap gets no keys. Nothing works
+// around that, so the icon says why hotkeys stopped. It also shows when the
+// settings nook checks change.
+fn watch_status() {
+    let mut last = None;
+    loop {
+        std::thread::sleep(STATUS_POLL);
+
+        let is_secure_input = unsafe { IsSecureEventInputEnabled() };
+        if is_secure_input != IS_SECURE_INPUT.swap(is_secure_input, Ordering::Relaxed) {
+            if is_secure_input {
+                warn!("Secure Input is on, hotkeys are paused");
+            } else {
+                info!("Secure Input is off");
+            }
+        }
+
+        // This thread has no autorelease pool of its own.
+        let now = autoreleasepool(|_| (is_setting_on(SPANS_DISPLAYS), is_setting_on(STAGE_MANAGER)));
+        let now = (is_secure_input, now);
+        if last != Some(now) {
+            last = Some(now);
+            on_main(update_icon);
+        }
     }
 }
 
@@ -654,6 +736,8 @@ unsafe extern "C-unwind" fn on_display_change(
 
     if let Some(mtm) = MainThreadMarker::new() {
         report_displays(mtm);
+        // Separate Spaces matter only with more than one display.
+        update_icon(mtm);
     }
 
     // A new display's menu bar shows up after the display does.

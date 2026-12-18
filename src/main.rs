@@ -95,6 +95,7 @@ fn run() -> Result<(), String> {
     // A broken file must not leave nook unable to start.
     let config = Config::load().unwrap_or_else(|e| {
         error!("{e}, using the built-in config");
+        runloop::set_config_error(Some(e));
         Config::defaults()
     });
     runloop::set_binds(config.binds.clone());

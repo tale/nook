@@ -969,9 +969,13 @@ impl State {
             Ok(config) => {
                 self.set_config(config);
                 self.apply_binds();
+                runloop::set_config_error(None);
                 info!("config reloaded");
             }
-            Err(e) => warn!("config reload failed: {e}"),
+            Err(e) => {
+                warn!("config reload failed: {e}");
+                runloop::set_config_error(Some(e));
+            }
         }
     }
 

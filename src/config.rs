@@ -93,13 +93,17 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         let mut config = Config::defaults();
         let path = path();
+        // Short enough for the menu.
+        let shown = std::env::var_os("HOME")
+            .and_then(|home| path.strip_prefix(home).ok())
+            .map_or_else(|| path.display().to_string(), |rest| format!("~/{}", rest.display()));
 
         match std::fs::read_to_string(&path) {
-            Ok(text) => config.apply(&text).map_err(|e| format!("{}: {e}", path.display()))?,
+            Ok(text) => config.apply(&text).map_err(|e| format!("{shown}: {e}"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::info!("no config at {}, using defaults", path.display());
+                tracing::info!("no config at {shown}, using defaults");
             }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Err(e) => return Err(format!("{shown}: {e}")),
         }
         Ok(config)
     }
@@ -119,7 +123,11 @@ impl Config {
 
     /// Layers `text` over this config. Nothing changes if any of it is bad.
     fn apply(&mut self, text: &str) -> Result<(), String> {
-        let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
+        // One line, for the menu, where toml's own message is a drawing.
+        let file: File = toml::from_str(text).map_err(|e| match e.span() {
+            Some(span) => format!("line {}: {}", text[..span.start].matches('\n').count() + 1, e.message()),
+            None => e.message().to_string(),
+        })?;
 
         let count = file.workspaces.unwrap_or(self.workspaces);
         if !(1..=MAX_WORKSPACES).contains(&count) {
@@ -343,6 +351,15 @@ mod tests {
         // alt-8 types a character again.
         config.apply("workspaces = 7").unwrap();
         assert_eq!(bind(&config, 0x1C, MOD_ALT), None);
+    }
+
+    #[test]
+    fn syntax_errors_are_one_line_naming_the_line() {
+        for text in ["gaps = 4\nworkspaces = \"x\"", "gaps = 4\nbogus = 1"] {
+            let error = Config::defaults().apply(text).unwrap_err();
+            assert!(error.starts_with("line 2: "), "{error}");
+            assert!(!error.contains('\n'), "{error}");
+        }
     }
 
     #[test]
