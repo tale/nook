@@ -493,7 +493,12 @@ unsafe extern "C-unwind" fn on_event(
         return event.as_ptr();
     };
 
-    emit(Event::Command(command));
+    // Held down, only resizing keeps going. Anything else would toggle back
+    // and forth, or move focus past the window it meant.
+    let is_repeat = CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventAutorepeat) != 0;
+    if !is_repeat || matches!(command, Command::Resize(_)) {
+        emit(Event::Command(command));
+    }
     ptr::null_mut()
 }
 
