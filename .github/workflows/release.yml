@@ -82,12 +82,14 @@ jobs:
           app_store_connect_api_key_json_file: ${{ runner.temp }}/api-key.json
 
       - name: Package
-        run: ditto -c -k --keepParent target/release/Nook.app "$ARTIFACT"
+        run: |
+          ditto -c -k --keepParent target/release/Nook.app "$ARTIFACT"
+          shasum -a 256 "$ARTIFACT" > "$ARTIFACT.sha256"
 
       - name: Upload
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$ARTIFACT"
+        run: gh release upload "$TAG" "$ARTIFACT" "$ARTIFACT.sha256" --clobber
 
       - name: Mint a tap token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -98,14 +100,7 @@ jobs:
           owner: tale
           repositories: homebrew-tap
 
-      - name: Bump the cask
-        uses: mislav/bump-homebrew-formula-action@f865c8b0dbebd6e263cc06782a0e974c61cf12d2 # v4.2
-        with:
-          formula-name: nook
-          formula-path: Casks/nook.rb
-          homebrew-tap: tale/homebrew-tap
-          push-to: tale/homebrew-tap
-          tag-name: ${{ env.TAG }}
-          download-url: https://github.com/tale/nook/releases/download/${{ env.TAG }}/${{ env.ARTIFACT }}
+      - name: Update the tap
         env:
-          COMMITTER_TOKEN: ${{ steps.tap.outputs.token }}
+          GH_TOKEN: ${{ steps.tap.outputs.token }}
+        run: gh workflow run update.yml --repo tale/homebrew-tap -f package=nook
